@@ -1,5 +1,13 @@
 # Change Log
 
+## [0.15.6] - unreleased
+
+### New
+
+- `PHunc::set`, `PHunc::replace`, and `PHunc::update` change the value of a
+  key in place, with the cost of a query, if the array of values implements
+  `SliceByValueMut`.
+
 ## [0.15.5] - 2026-11-26
 
 ### New

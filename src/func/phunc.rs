@@ -11,7 +11,7 @@ use std::borrow::Borrow;
 
 use mem_dbg::*;
 use num_primitive::PrimitiveInteger;
-use value_traits::slices::SliceByValue;
+use value_traits::slices::{SliceByValue, SliceByValueMut};
 
 use crate::func::lcp_mmphf::{BitPrefix, IntBitPrefix};
 use crate::func::phastr::{LevelParams, Remap, SeedStore, SeedStoreBuild};
@@ -112,9 +112,15 @@ pub unsafe trait Mphf {
 /// is useful for values stored in a [`BitFieldVec`], which are then accessed
 /// with [unaligned reads].
 ///
-/// Instances of this structure are immutable; they are built using the
-/// [constructors] listed below, or assembled using [`from_parts`], and can
-/// be serialized using [ε-serde] or [`serde`].
+/// The set of keys of an instance cannot change, but its values can: if
+/// the array is mutable (i.e., it implements [`SliceByValueMut`]), the
+/// methods [`set`], [`replace`], and [`update`] change the value of a key
+/// in place, with the cost of a query, as the minimal perfect hash function
+/// does not depend on the values.
+///
+/// Instances are built using the [constructors] listed below, or assembled
+/// using [`from_parts`], and can be serialized using [ε-serde] or
+/// [`serde`].
 ///
 /// The `phunc` binary (`cli` feature) builds and serializes instances of
 /// this structure.
@@ -127,7 +133,8 @@ pub unsafe trait Mphf {
 ///   fewer than about twenty bits. A query needs three memory accesses, but
 ///   they are independent. A [`VFunc`] does not associate a position with
 ///   each key, so it cannot be used to access other data: each array of
-///   data needs its own function.
+///   data needs its own function. Moreover, changing the value of a key
+///   requires rebuilding the function.
 ///
 /// - [`VFunc2`] and [`CompVFunc`] use less space when the distribution of
 ///   the values is skewed.
@@ -213,6 +220,9 @@ pub unsafe trait Mphf {
 /// [`from_parts`]: PHunc::from_parts
 /// [`index`]: PHunc::index
 /// [`get_with_index`]: PHunc::get_with_index
+/// [`set`]: PHunc::set
+/// [`replace`]: PHunc::replace
+/// [`update`]: PHunc::update
 /// [constructors]: PHunc#construction
 /// [`try_new`]: PHunc::try_new
 /// [`try_new_with_builder`]: PHunc::try_new_with_builder
@@ -347,6 +357,121 @@ impl<F: Mphf, D: SliceByValue> PHunc<F, D> {
     }
 }
 
+impl<F: Mphf, D: SliceByValueMut> PHunc<F, D> {
+    /// Sets the value associated with the given key.
+    ///
+    /// The value is written in place at the position of the key: the minimal
+    /// perfect hash function is not modified, so the cost is that of a
+    /// query. To read the previous value at the same time, use [`replace`];
+    /// to compute the new value from the previous one, use [`update`].
+    ///
+    /// The key must be in the original set: otherwise, the value of some
+    /// key of the original set (the padding value, if the function is
+    /// empty) is overwritten, and there is no way to detect it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the array cannot store the value: for example, a
+    /// [`BitFieldVec`] panics if the value does not fit in its bit width.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "rayon")]
+    /// # fn main() -> anyhow::Result<()> {
+    /// # use dsi_progress_logger::no_logs;
+    /// use sux::func::{PHastR, PHunc};
+    ///
+    /// let keys = ["apple", "banana", "cherry"];
+    /// let mut func =
+    ///     <PHunc<PHastR<str>, Box<[u32]>>>::try_par_new(&keys, &[1, 2, 3], no_logs![])?;
+    ///
+    /// func.set("banana", 20);
+    /// assert_eq!(func.get("banana"), 20);
+    /// assert_eq!(func.replace("cherry", 30), 3);
+    /// assert_eq!(func.get("cherry"), 30);
+    /// // The other values do not change
+    /// assert_eq!(func.get("apple"), 1);
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "rayon"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// [`replace`]: Self::replace
+    /// [`update`]: Self::update
+    /// [`BitFieldVec`]: crate::bits::BitFieldVec
+    #[inline(always)]
+    pub fn set(&mut self, key: impl Borrow<F::Key>, value: D::Value) {
+        let index = self.index(key);
+        // The checked method, as the array might have to check the value
+        self.values.set_value(index, value);
+    }
+
+    /// Sets the value associated with the given key, and returns the
+    /// previous value.
+    ///
+    /// See [`set`] for the details, and for the behavior on keys outside the
+    /// original set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the array cannot store the value (see [`set`]).
+    ///
+    /// [`set`]: Self::set
+    #[inline(always)]
+    pub fn replace(&mut self, key: impl Borrow<F::Key>, value: D::Value) -> D::Value {
+        let index = self.index(key);
+        self.values.replace_value(index, value)
+    }
+
+    /// Replaces the value associated with the given key with the result of
+    /// the given function applied to it, computing the output of the minimal
+    /// perfect hash function just once.
+    ///
+    /// See [`set`] for the details, and for the behavior on keys outside the
+    /// original set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the array cannot store the new value (see [`set`]).
+    ///
+    /// # Examples
+    ///
+    /// Counting the occurrences of the keys in a sequence:
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "rayon")]
+    /// # fn main() -> anyhow::Result<()> {
+    /// # use dsi_progress_logger::no_logs;
+    /// use sux::func::{PHastR, PHunc};
+    ///
+    /// let keys = ["apple", "banana", "cherry"];
+    /// let mut counts =
+    ///     <PHunc<PHastR<str>, Box<[u32]>>>::try_par_new(&keys, &[0; 3], no_logs![])?;
+    ///
+    /// for key in ["banana", "apple", "banana"] {
+    ///     counts.update(key, |count| count + 1);
+    /// }
+    /// assert_eq!(counts.get("apple"), 1);
+    /// assert_eq!(counts.get("banana"), 2);
+    /// assert_eq!(counts.get("cherry"), 0);
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "rayon"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// [`set`]: Self::set
+    #[inline(always)]
+    pub fn update(&mut self, key: impl Borrow<F::Key>, f: impl FnOnce(D::Value) -> D::Value) {
+        let index = self.index(key);
+        // SAFETY: see index
+        let value = unsafe { self.values.get_value_unchecked(index) };
+        self.values.set_value(index, f(value));
+    }
+}
+
 impl<F, D> PHunc<F, D> {
     /// Returns a reference to the minimal perfect hash function.
     pub const fn mphf(&self) -> &F {
@@ -356,7 +481,18 @@ impl<F, D> PHunc<F, D> {
     /// Returns a reference to the array of values, which are indexed by
     /// the positions returned by [`index`].
     ///
+    /// There is no mutable version of this method, as queries access the
+    /// array without bounds checks, and a mutable reference would make it
+    /// possible to change its length: to change a value, use [`set`],
+    /// [`replace`], or [`update`]; to change the array in other ways, use
+    /// [`into_parts`] and [`from_parts`].
+    ///
     /// [`index`]: Self::index
+    /// [`set`]: Self::set
+    /// [`replace`]: Self::replace
+    /// [`update`]: Self::update
+    /// [`into_parts`]: Self::into_parts
+    /// [`from_parts`]: Self::from_parts
     pub const fn values(&self) -> &D {
         &self.values
     }

@@ -299,6 +299,140 @@ fn test_index() -> Result<()> {
     Ok(())
 }
 
+/// Values can be changed in place: the other values and the positions of
+/// the keys do not change.
+#[test]
+fn test_set() -> Result<()> {
+    let keys: Vec<u64> = (0..10_000).collect();
+    let values: Vec<u64> = keys.iter().map(|&k| value(k)).collect();
+    let mut func = <PHunc<PHastR<u64>, Box<[u64]>>>::try_par_new(&keys, &values, no_logs![])?;
+    let indices: Vec<usize> = keys.iter().map(|key| func.index(key)).collect();
+
+    for &key in keys.iter().step_by(3) {
+        func.set(key, !value(key));
+    }
+    for &key in &keys {
+        let expected = if key % 3 == 0 {
+            !value(key)
+        } else {
+            value(key)
+        };
+        assert_eq!(func.get(key), expected);
+    }
+    // Replacing returns the previous value
+    for &key in keys.iter().step_by(3) {
+        assert_eq!(func.replace(key, value(key)), !value(key));
+    }
+    for &key in &keys {
+        func.update(key, |v| {
+            assert_eq!(v, value(key));
+            v ^ key
+        });
+    }
+    for (&key, &index) in keys.iter().zip(&indices) {
+        assert_eq!(func.get_with_index(key), (index, value(key) ^ key));
+    }
+    Ok(())
+}
+
+/// Values in a bit-field vector can be changed, too, as long as they fit in
+/// the bit width.
+#[test]
+fn test_set_bit_field() -> Result<()> {
+    let keys: Vec<u64> = (0..10_000).collect();
+    let values: Vec<usize> = keys.iter().map(|&k| value(k) as usize % 1000).collect();
+    let mut func =
+        <PHunc<PHastR<u64>, BitFieldVec<Box<[usize]>>>>::try_par_new(&keys, &values, no_logs![])?;
+    assert_eq!(func.values().bit_width(), 10);
+
+    for (&key, &value) in keys.iter().zip(&values) {
+        assert_eq!(func.replace(key, 1023 - value), value);
+    }
+    for (&key, &value) in keys.iter().zip(&values) {
+        assert_eq!(func.get(key), 1023 - value);
+        func.update(key, |v| 1023 - v);
+    }
+    for (&key, &value) in keys.iter().zip(&values) {
+        assert_eq!(func.get(key), value);
+    }
+    func.set(0_u64, 1023);
+    assert_eq!(func.get(0_u64), 1023);
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_set_too_large() {
+    let keys: Vec<u64> = (0..100).collect();
+    let mut func = <PHunc<PHastR<u64>, BitFieldVec<Box<[usize]>>>>::try_par_new(
+        &keys,
+        &[1_usize; 100],
+        no_logs![],
+    )
+    .unwrap();
+    // The bit width is one
+    func.set(0_u64, 2);
+}
+
+/// A function assembled from mutable references to arrays changes the
+/// arrays, and functions sharing a minimal perfect hash function are
+/// independent.
+#[test]
+fn test_set_refs() -> Result<()> {
+    let keys: Vec<u64> = (0..1000).collect();
+    let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![])?;
+    let mut first = vec![0_u64; keys.len()];
+    let mut second = BitFieldVec::<Box<[usize]>>::new_padded(10, keys.len());
+    {
+        let mut by_slice = PHunc::from_parts(&phf, first.as_mut_slice());
+        let mut by_bits = PHunc::from_parts(&phf, &mut second);
+        for &key in &keys {
+            by_slice.set(key, value(key));
+            by_bits.update(key, |v| v + key as usize);
+        }
+    }
+    for &key in &keys {
+        let index = phf.index(&key);
+        assert_eq!(first[index], value(key));
+        assert_eq!(second.index_value(index), key as usize);
+    }
+    Ok(())
+}
+
+/// Setting the value of a key outside the original set overwrites a value
+/// (the padding value, if the function is empty), but never writes out of
+/// bounds, also when the minimal perfect hash function does not clamp its
+/// output.
+#[test]
+fn test_set_foreign_keys() -> Result<()> {
+    for n in [0, 1, 2, 100, 1000] {
+        let keys: Vec<u64> = (0..n as u64).collect();
+        let values = vec![0_u64; n];
+        let mut func = <PHunc<PHastR<u64>, Box<[u64]>>>::try_par_new(&keys, &values, no_logs![])?;
+        for key in n as u64..n as u64 + 10_000 {
+            let index = func.index(key);
+            func.set(key, key);
+            assert_eq!(func.values().index_value(index), key);
+            assert_eq!(func.replace(key, key + 1), key);
+            func.update(key, |v| v + 1);
+            assert_eq!(func.get(key), key + 2);
+        }
+        assert_eq!(func.values().len(), n.max(1));
+
+        let keys: Vec<u64> = (0..n as u64).map(|i| i * 7 + 3).collect();
+        let phf = <LcpMmphfInt<u64>>::try_new(FromSlice::new(&keys), n, no_logs![])?;
+        // The output of a monotone function is not in range for all keys
+        const { assert!(!<LcpMmphfInt<u64> as Mphf>::CLAMPED) };
+        let mut func = PHunc::from_parts(phf, vec![0_u64; n.max(1)]);
+        for key in (0..10_000_u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 << 40) {
+            func.set(key, key);
+            assert_eq!(func.get(key), key);
+        }
+        assert_eq!(func.values().len(), n.max(1));
+    }
+    Ok(())
+}
+
 /// Functions can be assembled from references to their parts, so several
 /// functions can share the same minimal perfect hash function.
 #[test]

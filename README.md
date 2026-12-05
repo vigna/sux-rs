@@ -31,8 +31,9 @@ from [the DSI Utilities] and new structures.
 - a [minimal perfect hash function] with very fast construction and queries,
   using less than two bits per key;
 - [static functions based on minimal perfect hashing], whose space overhead
-  does not depend on the size of the values, which store values of any type,
-  and which provide an index that can be reused to access other data;
+  does not depend on the size of the values, which store values of any type
+  that can be modified in place, and which provide an index that can be
+  reused to access other data;
 - [monotone minimal perfect hash functions] based on longest common prefixes,
   which are [the fastest available] (using less than log₂*n* bits per key);
 - support for [signed minimal perfect hash functions];
@@ -81,7 +82,7 @@ too.
 | a static list of strings, with search | [`RearCodedList`] |
 | a static list of integers | [`CompIntList`], [`PrefixSumIntList`] |
 | an array with holes | [`PartialArray`] |
-| a value for each key of a static set | [`VFunc`]; [`VFunc2`] or [`CompVFunc`] if the values are skewed; [`PHunc`] if the values are large |
+| a value for each key of a static set | [`VFunc`]; [`VFunc2`] or [`CompVFunc`] if the values are skewed; [`PHunc`] if the values are large or must be modified |
 | a bijection between a static set of keys and [0 . . *n*) | [`PHastR`] |
 | the lexicographical rank of the keys of a static set | [`LcpMmphf`] |
 | approximate membership in a static set | [`VFilter`], or a [`SignedFunc`] |
