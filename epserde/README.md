@@ -8,32 +8,43 @@ is shared but the files between them.
 
 ## 1. Measure
 
-From the repository root:
+From the repository root, on a Linux machine that is doing nothing else:
 
 ```sh
-taskset -c 2 cargo bench --features rkyv,epserde,mmap --bench bench_elias_fano -- \
-    --save-baseline full --noplot
+epserde/measure.py runs/blew
 ```
 
-Writes `target/criterion`, baseline `full`. Takes hours;
-`EF_BENCH_CONFIGS=1M/8` in front of the command measures one configuration
-instead, in minutes. Stabilize the machine's clocks first — on an unprepared
-machine these measurements drifted by up to 18%.
+A timing depends on where the linker places each function and on where the
+kernel places the stack and the memory of each process: one build launched
+once fixes all of them at an arbitrary value, and a difference of several
+percent between two representations can appear or disappear with it (on an
+EPYC 9R45, single builds give for `get` at 2²⁰ an rkyv overhead between 0%
+and 15%). So
+the script builds the benchmark ten times, each time with the functions laid
+out in a different pseudorandom order, and launches each build twice, pinned
+to a core, in an empty environment; every number of the figure is the median
+of the twenty launches.
+
+It writes `runs/blew`: the executables, the criterion tree with one baseline
+`s<seed>-<launch>` per launch, the logs, and `run.log` with machine,
+toolchain, commit and progress. It takes hours (twenty launches of a quarter
+of an hour each); `--configs 1M/8` measures one configuration instead, in
+minutes, and `--help` lists the other options. An interrupted run is resumed
+by the same command.
 
 ## 2. Extract
 
 ```sh
-epserde/extract_samples.py target/criterion -o epserde/samples.json
+epserde/extract_samples.py runs/blew/criterion -o epserde/blew.json
 ```
 
-Pulls every raw timing out of the criterion tree into one file.
-`target/criterion` is not checked in and does not survive `cargo clean`;
-`samples.json` does.
+Pulls every raw timing of every launch out of the criterion tree into one
+file. The tree is not checked in; the file is.
 
 ## 3. Draw
 
 ```sh
-epserde/plot_rkyv_overhead.py epserde/samples.json -o epserde/rkyv_overhead
+epserde/plot_rkyv_overhead.py epserde/blew.json -o epserde/rkyv_overhead
 ```
 
 Writes `rkyv_overhead.pdf` and `.png`. Run it as often as you like — it only
@@ -43,50 +54,36 @@ reads.
 `--font-size`, `--color`, `--op`, and `--subject`/`--baseline-arm` to compare a
 different pair of representations.
 
-Drawing needs Linux Libertine or Libertinus Serif, the paper's text face,
-either installed (Fedora: `linux-libertine-fonts`, Debian:
-`fonts-linuxlibertine`) or from TeX Live, where the script finds it with
-`kpsewhich`. Only the machine that draws needs it, not the one that measures.
-If it is missing the script says so and names the package rather than silently
-substituting a face.
+Given several files, it draws one panel for each, side by side on a common
+scale, with `--title` naming each panel; the figure is then as wide as the
+text unless `--width` says otherwise.
+
+Drawing needs STIX Two Text, the paper's text face, either installed or from
+TeX Live (package `stix2-otf`), where the script finds it with `kpsewhich`.
+Only the machine that draws needs it, not the one that measures. If it is
+missing the script says so rather than silently substituting a face.
 
 ### Other hardware
 
-The same three steps, with different names in steps 2 and 3 so nothing is
-overwritten:
+The same three steps, with different names so nothing is overwritten:
 
 ```sh
-epserde/extract_samples.py target/criterion -o epserde/ryzen.json
-epserde/plot_rkyv_overhead.py epserde/ryzen.json -o epserde/ryzen_overhead
+epserde/measure.py runs/epyc
+epserde/extract_samples.py runs/epyc/criterion -o epserde/epyc.json
+epserde/plot_rkyv_overhead.py epserde/epyc.json -o epserde/epyc_overhead
 ```
 
 ## Including it in the paper
 
-The figure targets `epserde.tex`
-(`\documentclass[acmsmall,review,anonymous]{acmart}`): Linux Libertine at 8 pt,
-which is `\footnotesize` in that 10 pt document. Include it at natural size —
-scaling changes the type size and breaks the match.
+The figure targets `epserde.tex`, which is set in Wiley's `USG` class: STIX
+Two at 8 pt, in a 9 pt document with a 178 mm (7.0 in) text block. Include it
+at natural size, with `\includegraphics{rkyv_ef}`: scaling changes the type
+size and breaks the match.
 
-```latex
-\begin{figure}
-  \centering
-  \includegraphics{rkyv_overhead}
-  \caption{Cost of querying a zero-copy rkyv archive relative to an
-    \eserde{} image of the identical Elias--Fano structure, for $2^{20}$ and
-    $2^{30}$ elements. Both are memory-mapped images of the same unaligned
-    structure, so the comparison isolates the format. Each bar averages the
-    four lower-bit widths $\ell \in \{2,4,8,16\}$; whiskers span their
-    minimum and maximum.}
-  \label{fig:rkyv-overhead}
-\end{figure}
-```
-
-The default size, 2.638 × 1.8 in, is half of `acmsmall`'s 5.478 in
-`\textwidth` less a 0.2 in gap, so that it sits on a line next to the
-companion figure of `epserde-rs/rkyv-bench`; `--width 5.478` gives a
-full-width figure. Operation names are set in the text face because Inconsolata, the
-document's typewriter face, is not installed here; install it and redraw and
-they will be set in it.
+A figure drawn from one file is 3.4 × 1.8 in, half of the text width less a
+0.2 in gap; one drawn from several files is as wide as the text. `--width`
+overrides both. Operation names are set in Inconsolata, the document's
+typewriter face, if it is installed, and in the text face otherwise.
 
 `pdffonts` warns "Mismatch between font type and embedded font file". That is
 poppler being fussy about matplotlib's OpenType/CFF wrapper; ghostscript
@@ -94,45 +91,58 @@ validates it and both render correctly. Leave it unless a checker objects.
 
 ---
 
-## The stored run — 11 September 2026
+## The stored runs — December 2026
 
-`samples.json` here is from this machine:
+`blew.json`, `epyc.json` and `nexus.json` are the three runs the figure of the
+paper is drawn from, one panel each. All were made by `measure.py` with its
+defaults (ten builds, two launches each, pinned to core 2) from the same
+sources, lock file and compiler:
 
-| | |
-|---|---|
-| Source | commit `f6496216`, `--features rkyv,epserde,mmap` |
-| Started | 2026-09-11 22:27:13 |
-| Finished | 2026-09-12 05:27:24 (7 h 00 m) |
-| Host | 12th Gen Intel i7-12700KF, 62 GB RAM, Fedora 43 |
-| Pinning | every benchmark `taskset -c 2`, clocks stabilized beforehand |
-| Harness | criterion 0.7, default 100 samples after a 3 s warm-up |
+| | `blew.json` | `epyc.json` | `nexus.json` |
+|---|---|---|---|
+| Processor | Intel Core i7-12700KF | AMD EPYC 9R45 (EC2 `m8a.metal-24xl`) | Intel Xeon E-2388G |
+| System | Fedora 43, Linux 6.19.14 | Amazon Linux 2023, Linux 6.18.62 | Fedora 45, Linux 7.3.3 |
+| Compiler | rustc 1.100.1 | rustc 1.100.1 | rustc 1.100.1 |
+| Started (UTC) | 2026-12-04 21:10 | 2026-12-03 23:37 | 2026-12-05 13:48 |
+| Finished (UTC) | 2026-12-05 03:03 | 2026-12-04 03:57 | 2026-12-05 19:52 |
+| Launches | 20 of 20, 17 minutes each | 20 of 20, 13 minutes each | 20 of 20, 18 minutes each |
 
-288 benchmarks, 28 800 timings: 8 configurations (n ∈ {2²⁰, 2³⁰} ×
-l ∈ {2, 4, 8, 16}) × 8 query benchmarks (get/succ/pred/rank, checked and
-unchecked) × 4 representations, plus sequential and concurrent construction.
-The 95% confidence interval was a median of 0.83% of the mean and never
-exceeded 3.21%.
+The governor was `performance` on all three; the two Intel machines ran with
+turbo off, at 3.6 GHz and 3.2 GHz, the EPYC at 4.5 GHz. The Xeon is a shared
+machine: the processor time used outside the benchmark's core was recorded
+throughout, and no launch overlapped another job for more than two minutes.
 
-`samples.json` maps `group/arm/param` to the `times` and `iters` criterion
-recorded; dividing elementwise gives nanoseconds per operation. Averaging those
-reproduces criterion's own mean estimate to within 1e-13%.
+Each file holds 96 benchmarks (two sizes × four widths × four operations ×
+three representations: the in-memory structure, the ε-serde image and the
+rkyv archive), each with 20 launches of 100 timings.
 
 ### Results
 
-- **ε-serde costs nothing.** A mapped ε-serde image queries at the speed of the
-  in-memory structure it was written from: −0.23% at 2²⁰ and +1.17% at 2³⁰, at
-  or below the measurement floor.
-- **rkyv does not.** Against an ε-serde image of the identical structure — both
-  mapped, so the comparison isolates the format — the rkyv archive is
-  **+10.4% at 2²⁰ and +17.1% at 2³⁰**, +13.8% overall, worst case +23.9%.
-- **Unaligned is never slower than aligned**, and is faster where the lower
-  bits dominate: −3.0% on get, −1.7% on rank. Both images hold the unaligned
-  structure, so it is their correct term of comparison.
-- **Scaling.** 2²⁰ → 2³⁰ multiplies query time by 3.43× (rank) to 4.19× (succ)
-  — the cache hierarchy, not the algorithm.
+Overhead of the rkyv archive over the ε-serde image, in percent: mean over
+the four widths [minimum, maximum].
 
-**Caveat on the concurrent build.** Everything in this run was pinned to one
-core, `ef_build_conc` included, so its threads all shared that core. The
-`t = 4, 8, 16` measurements do not show parallel scaling: at 2³⁰ with l = 8 the
-three land within 0.03% of one another, all ≈3.1× the sequential build. That
-flatness is the pinning. Measuring the concurrent builder needs an unpinned run.
+| | get | succ | pred | rank |
+|---|---|---|---|---|
+| Core i7, 2²⁰ | 4.6 [4.4, 4.7] | 13.0 [12.1, 13.9] | 10.8 [10.5, 11.3] | 12.1 [11.8, 12.4] |
+| Core i7, 2³⁰ | 21.1 [21.0, 21.4] | 22.5 [21.8, 23.5] | 13.7 [10.2, 19.8] | 12.8 [11.7, 14.2] |
+| EPYC, 2²⁰ | 8.8 [8.5, 9.5] | 12.2 [11.7, 13.1] | 10.9 [10.3, 11.9] | 11.7 [11.6, 11.9] |
+| EPYC, 2³⁰ | 14.7 [14.5, 14.9] | 7.9 [7.4, 8.6] | 4.2 [3.3, 4.9] | 11.8 [11.6, 12.2] |
+| Xeon, 2²⁰ | 8.1 [7.8, 8.2] | 8.4 [7.8, 9.7] | 7.7 [7.2, 8.5] | 7.5 [7.1, 8.0] |
+| Xeon, 2³⁰ | 6.4 [5.0, 7.6] | 6.2 [5.7, 6.9] | 3.7 [3.5, 3.9] | 6.7 [6.2, 7.4] |
+
+The ε-serde image against the in-memory structure it was written from,
+averaged over operations and widths: +0.2% at 2²⁰ and +0.9% at 2³⁰ on the
+Core i7, −0.3% and −0.2% on the EPYC, −0.4% and +0.7% on the Xeon.
+
+What a single launch would have given: on the EPYC, for `get` at 2²⁰ with
+l = 8, an rkyv overhead between 0.0% and 14.6% depending on the build (the
+median is 7.9%, and the two launches of a build agree within a point); on the
+Core i7, between 2.7% and 6.5%; on the Xeon, between 6.7% and 10.5%.
+
+The figure is drawn with
+
+```sh
+epserde/plot_rkyv_overhead.py epserde/blew.json epserde/epyc.json epserde/nexus.json \
+    --title "Intel Core i7-12700KF" --title "AMD EPYC 9R45" \
+    --title "Intel Xeon E-2388G" -o rkyv_ef
+```

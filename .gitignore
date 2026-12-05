@@ -6,6 +6,7 @@ lcov.info
 TODO
 python/plots
 plots
+runs
 .info
 *.sh
 docs

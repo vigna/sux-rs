@@ -1,5 +1,5 @@
 use criterion::measurement::WallTime;
-use criterion::{BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkGroup, BenchmarkId, Criterion, criterion_group};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::hint::black_box;
@@ -68,6 +68,27 @@ fn configs() -> &'static [(usize, usize)] {
             configs
         }
     })
+}
+
+/// The environment variable selecting the benchmark groups to run.
+const GROUPS_VAR: &str = "EF_BENCH_GROUPS";
+
+/// Returns whether the benchmark group with the given name has to be run.
+///
+/// All groups are run, unless the environment variable
+/// [`EF_BENCH_GROUPS`](GROUPS_VAR) is set, in which case it is parsed as a
+/// comma-separated list of group names (e.g., `ef_get_unchecked,ef_rank`),
+/// and only the groups in the list are run.
+///
+/// A Criterion filter skips the measurements of the benchmarks it does not
+/// select, but not the code around them, so every group would still build
+/// its structures, which takes minutes for the largest configurations: a
+/// group that is not selected returns immediately instead.
+fn group_enabled(name: &str) -> bool {
+    match std::env::var(GROUPS_VAR) {
+        Err(_) => true,
+        Ok(spec) => spec.split(',').any(|g| g.trim() == name),
+    }
 }
 
 /// Parses an element count, which must be a power of two, possibly written
@@ -173,6 +194,12 @@ fn gen_values(n: usize, l: usize, first: u64) -> Vec<u64> {
 ///
 /// Each iteration performs one operation, cycling through the pregenerated
 /// query array using a counter and masking.
+///
+/// Criterion calls the benchmark closure once per sample, and its samples
+/// have increasing lengths. The counter is thus carried over from a sample to
+/// the next: restarting it would make every sample repeat the same first
+/// queries, and on a structure that does not fit the cache the short samples
+/// would find the lines they need still cached.
 fn bench_arm<E, Q: Copy, R>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     name: &str,
@@ -181,13 +208,15 @@ fn bench_arm<E, Q: Copy, R>(
     ef: &E,
     op: impl Fn(&E, Q) -> R,
 ) {
+    let mut start = 0usize;
     group.bench_function(BenchmarkId::new(name, param), |b| {
-        let mut ctr = 0usize;
+        let mut ctr = start;
         b.iter(|| {
             let q = queries[ctr & QUERY_MASK];
             ctr = ctr.wrapping_add(1);
             black_box(op(ef, q))
-        })
+        });
+        start = ctr;
     });
 }
 
@@ -216,14 +245,17 @@ mod images {
         pub rkyv: PathBuf,
     }
 
+    /// The temporary directory containing the images, created by the first
+    /// call to [`images`] and deleted by [`cleanup`].
+    static DIR: Mutex<Option<tempfile::TempDir>> = Mutex::new(None);
+
     /// Returns the images of the given configuration, writing them out on the
     /// first call.
     ///
     /// The images are leaked so that they can be borrowed by every benchmark;
     /// they are just paths, and the temporary directory containing the files
-    /// is deleted when the process exits.
+    /// is deleted by [`cleanup`].
     pub fn images(n: usize, l: usize, ef: &EfUnaligned) -> &'static Images {
-        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
         static CACHE: OnceLock<Mutex<BTreeMap<(usize, usize), &'static Images>>> = OnceLock::new();
 
         let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -232,7 +264,9 @@ mod images {
             return images;
         }
 
-        let dir = DIR.get_or_init(|| tempfile::tempdir().expect("cannot create a temporary dir"));
+        let mut dir = DIR.lock().unwrap();
+        let dir =
+            dir.get_or_insert_with(|| tempfile::tempdir().expect("cannot create a temporary dir"));
         let images = Box::leak(Box::new(Images {
             #[cfg(all(feature = "epserde", feature = "mmap"))]
             eps: {
@@ -266,6 +300,17 @@ mod images {
         cache.insert((n, l), images);
         images
     }
+
+    /// Deletes the temporary directory containing the images.
+    ///
+    /// A static is never dropped, so the directory has to be deleted
+    /// explicitly once all benchmarks have been run: the images of the
+    /// largest configurations take gigabytes.
+    pub fn cleanup() {
+        if let Some(dir) = DIR.lock().unwrap().take() {
+            dir.close().expect("cannot delete the temporary dir");
+        }
+    }
 }
 
 /// Memory-maps a file for rkyv zero-copy access.
@@ -296,6 +341,9 @@ fn mmap_file(path: &std::path::Path) -> mmap_rs::Mmap {
 macro_rules! bench_ef {
     ($queries:ident, $fn_name:ident, $group_name:expr, |$ef:ident, $q:ident| $op:expr) => {
         fn $fn_name(c: &mut Criterion) {
+            if !group_enabled($group_name) {
+                return;
+            }
             let mut group = c.benchmark_group($group_name);
             for &(n, l) in configs() {
                 let (ef, first, _) = build_ef(n, l);
@@ -318,8 +366,11 @@ macro_rules! bench_ef {
 
                 #[cfg(all(feature = "epserde", feature = "mmap"))]
                 {
+                    // Like the rkyv archive below, the image is used from a
+                    // mapping of its file (`load_mmap` would instead copy it
+                    // into anonymous memory).
                     let case = unsafe {
-                        <EfUnaligned as epserde::deser::Deserialize>::load_mmap(
+                        <EfUnaligned as epserde::deser::Deserialize>::mmap(
                             &images.eps,
                             epserde::deser::Flags::empty(),
                         )
@@ -397,6 +448,9 @@ bench_ef!(
 bench_ef!(values, bench_rank, "ef_rank", |ef, v| Pred::rank(ef, v));
 
 fn bench_build_sequential(c: &mut Criterion) {
+    if !group_enabled("ef_build_seq") {
+        return;
+    }
     let mut group = c.benchmark_group("ef_build_seq");
     for &(n, l) in configs() {
         let u = (1u64 << l) * n as u64;
@@ -419,6 +473,9 @@ fn bench_build_sequential(c: &mut Criterion) {
 }
 
 fn bench_build_concurrent(c: &mut Criterion) {
+    if !group_enabled("ef_build_conc") {
+        return;
+    }
     let thread_counts = [4, 8, 16];
     let mut group = c.benchmark_group("ef_build_conc");
     for &(n, l) in configs() {
@@ -470,4 +527,12 @@ criterion_group!(
     bench_build_sequential,
     bench_build_concurrent,
 );
-criterion_main!(benches);
+
+// What `criterion_main!(benches)` expands to, plus the deletion of the
+// serialized images.
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    #[cfg(any(all(feature = "epserde", feature = "mmap"), feature = "rkyv"))]
+    images::cleanup();
+}

@@ -10,32 +10,39 @@ USAGE.  It draws from a `samples.json` produced by `extract_samples.py`:
 
     ./plot_rkyv_overhead.py samples.json -o rkyv_overhead
 
+With several files it draws one panel for each, side by side on a common
+scale, so that the machines can be compared at a glance:
+
+    ./plot_rkyv_overhead.py blew.json epyc.json nexus.json \\
+        --title "Intel Core i7-12700KF" --title "AMD EPYC 9R45" \\
+        --title "Intel Xeon E-2388G" -o rkyv_ef
+
 Options:
 
-    --width 5.478             full acmsmall \\textwidth (default 2.638, half
-                              of it less a 0.2in gap, for two on a line)
+    --width 7.0               the full \\textwidth (default 3.4, half of it
+                              less a 0.2in gap, for two on a line; with
+                              several files, the full width)
+    --title TEXT              the title of a panel (once for each file)
     --bar-width 0.4           thinner bars (default 0.6)
     --color                   colour instead of grayscale
     --op rank --op succ       a subset of the operations
     --baseline-arm unaligned  measure against memory instead of ε-serde
     --font "Some Family"      a text face other than the paper's
 
-TYPOGRAPHY.  The target document is ``epserde.tex``, which is
-``\\documentclass[acmsmall,review,anonymous]{acmart}``: Linux Libertine text,
-Inconsolata typewriter, newtxmath math, a 10pt base size and a 5.478in text
-width.  This script therefore sets Linux Libertine for both text and math and
-defaults to 8pt, which is ``\\footnotesize`` in a 10pt document.  Include the
-result at natural size -- ``\\includegraphics{rkyv_overhead}`` with no scaling
--- or the type will no longer be 8pt.
+TYPOGRAPHY.  The target document is ``epserde.tex``, which is set in Wiley's
+``USG`` class: STIX Two text and math, Inconsolata typewriter, a 9pt base size
+and a 178mm (7.0in) text width.  This script therefore sets STIX Two Text for
+both text and math and defaults to 8pt.  Include the result at natural size
+-- ``\\includegraphics{rkyv_ef}`` with no scaling -- or the type will no
+longer be 8pt.
 
 Glyphs are embedded as TrueType (``pdf.fonttype = 42``) rather than Type 3,
 which some publishers reject.
 
-Linux Libertine (or Libertinus Serif) must be available, either installed
-system-wide (Fedora: ``linux-libertine-fonts``; Debian:
-``fonts-linuxlibertine``) or as part of TeX Live, whose OpenType files the
-script finds with ``kpsewhich`` when the face is not installed.  If matplotlib
-does not see a newly installed face, clear the font cache:
+STIX Two Text must be available, either installed system-wide or as part of
+TeX Live (package ``stix2-otf``), whose OpenType files the script finds with
+``kpsewhich`` when the face is not installed.  If matplotlib does not see a
+newly installed face, clear the font cache:
 ``rm ~/.cache/matplotlib/fontlist-*.json``.
 """
 
@@ -61,8 +68,8 @@ ARMS = ["aligned", "unaligned", "eps", "rkyv"]
 ARM_PROSE = {"aligned": "aligned", "unaligned": "unaligned",
              "eps": "$\\varepsilon$-serde", "rkyv": "rkyv"}
 
-#: Text face of the target document, most-preferred first.
-SERIF = ["Linux Libertine O", "Linux Libertine", "Libertinus Serif"]
+#: Text face of the target document.
+SERIF = ["STIX Two Text"]
 
 #: Typewriter face of the target document. The operation names are Rust
 #: methods, which the paper sets in \texttt; if it is installed we match it,
@@ -72,17 +79,15 @@ MONO = ["Inconsolata", "Inconsolata LGC"]
 #: OpenType files of those faces as TeX Live names them, used when the faces
 #: are not installed system-wide but come with TeX (e.g., MacPorts, MacTeX).
 TEX_FONTS = [
-    "LinLibertine_R.otf", "LinLibertine_RI.otf",
-    "LinLibertine_RB.otf", "LinLibertine_RBI.otf",
-    "LibertinusSerif-Regular.otf", "LibertinusSerif-Italic.otf",
-    "LibertinusSerif-Bold.otf", "LibertinusSerif-BoldItalic.otf",
+    "STIXTwoText-Regular.otf", "STIXTwoText-Italic.otf",
+    "STIXTwoText-Bold.otf", "STIXTwoText-BoldItalic.otf",
 ]
 
-#: acmsmall \textwidth: 6.75in paper less 46pt inner and 46pt outer margins.
-ACMSMALL_TEXTWIDTH = 6.75 - 92 / 72.27
+#: \textwidth of the target document, in inches (178mm).
+TEXTWIDTH = 7.0
 
 #: Default width: two figures side by side on a line, 0.2in apart.
-HALF_WIDTH = (ACMSMALL_TEXTWIDTH - 0.2) / 2
+HALF_WIDTH = (TEXTWIDTH - 0.2) / 2
 
 #: Default width of the bars of an operation together, as a fraction of the
 #: distance between operations.
@@ -97,10 +102,14 @@ PARAM_RE = re.compile(r"^(\d+[KMG]?)_l=(\d+)(?:_t=(\d+))?$")
 
 # ---------------------------------------------------------------- input
 def load(source):
-    """Per-benchmark means from a `samples.json` of raw timings.
+    """Per-benchmark times from a `samples.json` of raw timings.
 
-    criterion's mean point estimate is just the mean of the per-iteration
-    times, so averaging the raw timings reproduces it exactly.
+    The time of a benchmark in a launch is the mean of its per-iteration
+    times, which is criterion's mean point estimate. The time of a benchmark
+    is the median over its launches: a launch fixes the placement of code,
+    stack and memory, and the median is taken over those placements.
+
+    Returns the rows and the number of launches.
     """
     path = Path(source)
     if not path.is_file():
@@ -111,24 +120,28 @@ def load(source):
         sys.exit(f"error: {path} is not a samples file (expected an object keyed "
                  f"`group/arm/param`).\n"
                  f"  Produce one with:  extract_samples.py target/criterion -o {path}")
-    rows = []
+    rows, launches = [], set()
     for key, v in obj.items():
         group, arm, param = key.split("/")
         m = PARAM_RE.match(param)
         if not m:
             continue
-        per = [t / i for t, i in zip(v["times"], v["iters"])]
+        # A file with a single launch has its timings directly under the key.
+        runs = v["runs"] if "runs" in v else {"": v}
+        launches.update(runs)
         rows.append({
             "group": group, "arm": arm, "n": m.group(1), "l": int(m.group(2)),
-            "t": int(m.group(3)) if m.group(3) else None, "mean": st.mean(per),
+            "t": int(m.group(3)) if m.group(3) else None,
+            "time": st.median(st.mean(t / i for t, i in zip(r["times"], r["iters"]))
+                              for r in runs.values()),
         })
     if not rows:
         sys.exit(f"error: {path} holds no recognisable benchmarks")
-    return rows
+    return rows, len(launches)
 
 
 def index_of(rows):
-    return {(r["group"], r["arm"], r["n"], r["l"]): r["mean"]
+    return {(r["group"], r["arm"], r["n"], r["l"]): r["time"]
             for r in rows if r["t"] is None}
 
 
@@ -178,9 +191,8 @@ def pick_serif(override):
     sys.exit(
         f"error: none of {candidates} is available to matplotlib, either "
         f"installed or from TeX, so the figure would not match the paper.\n"
-        f"  Fedora: sudo dnf install linux-libertine-fonts\n"
-        f"  Debian: sudo apt install fonts-linuxlibertine\n"
-        f"  then:   rm ~/.cache/matplotlib/fontlist-*.json\n"
+        f"  Install it, or the TeX Live package stix2-otf, then run\n"
+        f"    rm ~/.cache/matplotlib/fontlist-*.json\n"
         f"  or pass --font to name a face you do have."
     )
 
@@ -194,8 +206,8 @@ def style(serif, font_size):
     plt.rcParams.update({
         "font.family": "serif",
         "font.serif": [serif],
-        # newtxmath is not available to matplotlib; setting the text face for
-        # math too keeps the few mathematical labels consistent with the body.
+        # Setting the text face for math too keeps the few mathematical
+        # labels consistent with the body.
         "mathtext.fontset": "custom",
         "mathtext.rm": serif,
         "mathtext.it": f"{serif}:italic",
@@ -220,8 +232,11 @@ def main():
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", nargs="?", default=str(here / "samples.json"),
-                    help="a samples.json of raw timings (default: samples.json here)")
+    ap.add_argument("source", nargs="*", default=[str(here / "samples.json")],
+                    help="samples.json files of raw timings, one for each panel "
+                         "(default: samples.json here)")
+    ap.add_argument("--title", action="append", dest="titles", metavar="TEXT",
+                    help="the title of a panel; give one for each file")
     ap.add_argument("-o", "--out", default=str(here / "rkyv_overhead"),
                     help="output path without extension")
     ap.add_argument("--op", action="append", choices=OPS, dest="ops",
@@ -230,85 +245,113 @@ def main():
                     help="the representation whose cost is plotted")
     ap.add_argument("--baseline-arm", choices=ARMS, default="eps", dest="ref",
                     help="the representation it is measured against")
-    ap.add_argument("--width", type=float, default=HALF_WIDTH,
-                    help=f"inches (default {HALF_WIDTH:.3f}, two figures on a line); "
-                         f"acmsmall \\textwidth is {ACMSMALL_TEXTWIDTH:.3f}")
+    ap.add_argument("--width", type=float,
+                    help=f"inches (default {HALF_WIDTH:.1f}, two figures on a line, "
+                         f"or {TEXTWIDTH:.1f}, the \\textwidth, with several files)")
     ap.add_argument("--height", type=float, default=1.8, help="inches")
     ap.add_argument("--bar-width", type=float, default=BAR_WIDTH,
                     help="width of the bars of an operation together, as a fraction "
                          "of the distance between operations (default: %(default)s)")
     ap.add_argument("--font-size", type=float, default=8.0,
-                    help="points; 8 is \\footnotesize in a 10pt document")
+                    help="points (default: %(default)s)")
     ap.add_argument("--font", help="text face to use instead of the paper's")
     ap.add_argument("--color", action="store_true")
     args = ap.parse_args()
 
-    rows = load(args.source)
-    index = index_of(rows)
-    query = [r for r in rows if not r["group"].startswith("ef_build")]
-    ops = args.ops or [o for o in OPS if any(r["group"] == f"ef_{o}_unchecked" for r in query)]
-    ls = sorted({r["l"] for r in query})
-    scales = sorted({r["n"] for r in query}, key=n_value)
-    if not ops or not scales:
-        sys.exit("error: the dataset contains no unchecked query measurements")
+    several = len(args.source) > 1
+    titles = args.titles or [None] * len(args.source)
+    if len(titles) != len(args.source):
+        ap.error("--title must be given once for each file")
+    width = args.width or (TEXTWIDTH if several else HALF_WIDTH)
 
     serif = pick_serif(args.font)
     mono = pick_mono()
     style(serif, args.font_size)
 
-    fills = ["#9ec5f4", "#2a78d6"] if args.color else ["#d4d4d4", "#585858"]
-    if len(scales) > len(fills):  # more sizes than the two-tone scheme covers
-        fills = [str(v) for v in np.linspace(0.85, 0.3, len(scales))]
+    fig, axes = plt.subplots(1, len(args.source), figsize=(width, args.height),
+                             sharey=True, squeeze=False)
+    tops, report = [], []
+    for ax, source, title in zip(axes[0], args.source, titles):
+        rows, launches = load(source)
+        index = index_of(rows)
+        query = [r for r in rows if not r["group"].startswith("ef_build")]
+        ops = args.ops or [o for o in OPS
+                           if any(r["group"] == f"ef_{o}_unchecked" for r in query)]
+        ls = sorted({r["l"] for r in query})
+        scales = sorted({r["n"] for r in query}, key=n_value)
+        if not ops or not scales:
+            sys.exit(f"error: {source} contains no unchecked query measurements")
 
-    fig, ax = plt.subplots(figsize=(args.width, args.height))
-    x = np.arange(len(ops))
-    bw = args.bar_width / len(scales)
-    top = 0.0
+        fills = ["#9ec5f4", "#2a78d6"] if args.color else ["#d4d4d4", "#585858"]
+        if len(scales) > len(fills):  # more sizes than the two-tone scheme covers
+            fills = [str(v) for v in np.linspace(0.85, 0.3, len(scales))]
 
-    for k, n in enumerate(scales):
-        means, lo, hi = [], [], []
-        for op in ops:
-            vs = [overhead(index, op, n, l, args.subject, args.ref) for l in ls]
-            m = st.mean(vs)
-            means.append(m)
-            lo.append(m - min(vs))
-            hi.append(max(vs) - m)
-        pos = x + (k - (len(scales) - 1) / 2) * bw
-        # A small gap between neighbouring bars keeps their labels apart.
-        ax.bar(pos, means, bw * BAR_FILL, label=scale_label(n), color=fills[k],
-               edgecolor="black", linewidth=0.5, zorder=3)
-        ax.errorbar(pos, means, yerr=[lo, hi], fmt="none", ecolor="black",
-                    elinewidth=0.5, capsize=1.5, capthick=0.5, zorder=4)
-        for p, m, h in zip(pos, means, hi):
-            ax.annotate(f"{m:.1f}", (p, m + h), textcoords="offset points",
-                        xytext=(0, 2), ha="center",
-                        fontsize=args.font_size - 1.5, zorder=5)
-        top = max(top, max(m + h for m, h in zip(means, hi)))
+        x = np.arange(len(ops))
+        bw = args.bar_width / len(scales)
+        top = 0.0
+        table = []
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(ops, **({"fontfamily": mono} if mono else {}))
-    ax.set_ylabel(f"{ARM_PROSE[args.subject]} overhead\nover {ARM_PROSE[args.ref]} (%)")
-    ax.set_ylim(0, top * 1.20)
-    ax.set_xlim(-0.55, len(ops) - 0.45)
-    ax.yaxis.grid(True, color="#d8d8d8", linewidth=0.4, zorder=0)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    ax.tick_params(length=2.0, pad=2)
-    ax.legend(ncol=len(scales), loc="upper left", fontsize=args.font_size - 0.5)
+        for k, n in enumerate(scales):
+            means, lo, hi = [], [], []
+            for op in ops:
+                vs = [overhead(index, op, n, l, args.subject, args.ref) for l in ls]
+                m = st.mean(vs)
+                means.append(m)
+                lo.append(m - min(vs))
+                hi.append(max(vs) - m)
+                table.append(f"       {n:>3} {op:5} {m:+6.1f}%  [{min(vs):+.1f}, {max(vs):+.1f}]")
+            pos = x + (k - (len(scales) - 1) / 2) * bw
+            # A small gap between neighbouring bars keeps their labels apart.
+            ax.bar(pos, means, bw * BAR_FILL, label=scale_label(n), color=fills[k],
+                   edgecolor="black", linewidth=0.5, zorder=3)
+            ax.errorbar(pos, means, yerr=[lo, hi], fmt="none", ecolor="black",
+                        elinewidth=0.5, capsize=1.5, capthick=0.5, zorder=4)
+            for p, m, h in zip(pos, means, hi):
+                # In a narrow panel the labels of two bars of similar height
+                # would overlap, so there they are written vertically.
+                ax.annotate(f"{m:.1f}", (p, m + h), textcoords="offset points",
+                            xytext=(0, 2), ha="center",
+                            **({"rotation": 90, "va": "bottom"} if several else {}),
+                            fontsize=args.font_size - 1.5, zorder=5)
+            top = max(top, max(m + h for m, h in zip(means, hi)))
 
-    fig.tight_layout(pad=0.2)
+        ax.set_xticks(x)
+        ax.set_xticklabels(ops, **({"fontfamily": mono} if mono else {}))
+        ax.set_xlim(-0.55, len(ops) - 0.45)
+        ax.yaxis.grid(True, color="#d8d8d8", linewidth=0.4, zorder=0)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(length=2.0, pad=2)
+        if title:
+            ax.set_title(title, fontsize=args.font_size, pad=3)
+        tops.append(top)
+        report.append((source, len(rows), launches, ops, scales, ls, table))
+
+    first = axes[0][0]
+    first.set_ylabel(f"{ARM_PROSE[args.subject]} overhead\nover {ARM_PROSE[args.ref]} (%)")
+    # The vertical labels of several panels need more room above the bars.
+    first.set_ylim(0, max(tops) * (1.30 if several else 1.20))
+    # With several panels the legend goes where the bars are lowest.
+    legend = axes[0][tops.index(min(tops))] if several else first
+    legend.legend(ncol=len(report[0][4]), loc="upper right" if several else "upper left",
+                  fontsize=args.font_size - 0.5)
+
+    fig.tight_layout(pad=0.2, w_pad=0.8)
     pdf, png = f"{args.out}.pdf", f"{args.out}.png"
     fig.savefig(pdf)
     fig.savefig(png, dpi=400)
 
-    print(f"read   {args.source} ({len(rows)} measurements)")
-    print(f"plot   {args.subject} against {args.ref}; "
-          f"{len(ops)} ops x {len(scales)} sizes, averaged over l in {ls}")
+    for source, n_rows, launches, ops, scales, ls, table in report:
+        print(f"read   {source} ({n_rows} measurements, "
+              f"median of {launches} launch{'es' if launches != 1 else ''})")
+        print(f"plot   {args.subject} against {args.ref}; "
+              f"{len(ops)} ops x {len(scales)} sizes, averaged over l in {ls}")
+        print("\n".join(table))
     print(f"font   {serif} at {args.font_size}pt"
           + (f"; operation names in {mono}" if mono else
              "; operation names in the text face (Inconsolata not installed)"))
-    print(f"size   {args.width:.3f} x {args.height:.3f} in")
+    print(f"size   {width:.3f} x {args.height:.3f} in")
     print(f"wrote  {pdf}\nwrote  {png}")
 
 
