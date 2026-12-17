@@ -379,7 +379,8 @@ mod build {
                 // First key of a new bucket.
                 if i > 0 {
                     let lcp = store_lcp(&mut self.lcp_bit_lens, self.curr_lcp_bits)?;
-                    self.first_keys_arena.truncate(self.curr_start + lcp.div_ceil(8));
+                    self.first_keys_arena
+                        .truncate(self.curr_start + lcp.div_ceil(8));
                     self.first_keys_bounds.push(self.first_keys_arena.len());
                     closed = Some(lcp);
                 }
@@ -406,7 +407,8 @@ mod build {
         /// At least one key must have been scanned.
         pub(crate) fn finish(&mut self) -> Result<usize> {
             let lcp = store_lcp(&mut self.lcp_bit_lens, self.curr_lcp_bits)?;
-            self.first_keys_arena.truncate(self.curr_start + lcp.div_ceil(8));
+            self.first_keys_arena
+                .truncate(self.curr_start + lcp.div_ceil(8));
             self.first_keys_bounds.push(self.first_keys_arena.len());
             // Vec growth is geometric, so the arena can hold slack capacity;
             // release the slack before the large VFunc builds.
@@ -1250,10 +1252,6 @@ mod build {
             pl.pop_log_target();
             let lcp_len_offset = result?;
 
-            // -- Build lcp_to_bucket VFunc (sequential, small) --
-            pl.push_log_target(" ▸ lcp_to_bucket");
-            pl.info(format_args!("Building LCP → bucket function..."));
-            // Sequential: num_buckets is small and we avoid materializing the key set
             let lcp_to_bucket = build_bytes_lcp_to_bucket(
                 &scan.first_keys_arena,
                 &scan.first_keys_bounds,
@@ -1261,7 +1259,6 @@ mod build {
                 lcp_to_bucket_builder,
                 pl,
             )?;
-            pl.pop_log_target();
 
             Ok(Self::assemble(
                 n,
