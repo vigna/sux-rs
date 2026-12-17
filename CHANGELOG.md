@@ -4,7 +4,7 @@
 
 ### New
 
-- Support for ε-serde 0.13.3 checked mehods.
+- Support for ε-serde 0.13.3 checked methods.
 
 ### Improved
 
