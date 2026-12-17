@@ -8,6 +8,7 @@ use std::ops::{BitXor, BitXorAssign};
 
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use mem_dbg::{FlatType, MemSize};
@@ -122,8 +123,8 @@ where
     for<'a> <Box<[W]> as SliceByValueMut>::ChunksMut<'a>: Send,
     for<'a> <<Box<[W]> as SliceByValueMut>::ChunksMut<'a> as Iterator>::Item:
         Send + BitFieldSliceMut<Value = W>,
-    VFilter<usize, Box<[W]>, S, E>: Serialize,
-    VFilter<str, Box<[W]>, S, E>: Serialize,
+    VFilter<usize, Box<[W]>, S, E>: Serialize + Checkable,
+    VFilter<str, Box<[W]>, S, E>: Serialize + Checkable,
 {
     if args.unaligned {
         log::warn!(
@@ -151,7 +152,7 @@ where
                 &mut pl,
             )?;
             check_num_keys(filter.len(), args.n)?;
-            unsafe { store_as_is(&filter, args.filter.as_ref()) }
+            store_as_is(&filter, args.filter.as_ref())
         } else {
             let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
             let filter = <VFilter<str, Box<[W]>, S, E>>::try_par_new_with_builder(
@@ -159,7 +160,7 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store_as_is(&filter, args.filter.as_ref()) }
+            store_as_is(&filter, args.filter.as_ref())
         }
     } else {
         let n = args.n.unwrap();
@@ -169,13 +170,13 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store_as_is(&filter, args.filter.as_ref()) }
+            store_as_is(&filter, args.filter.as_ref())
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let filter = <VFilter<usize, Box<[W]>, S, E>>::try_par_new_with_builder(
                 &keys, builder, &mut pl,
             )?;
-            unsafe { store_as_is(&filter, args.filter.as_ref()) }
+            store_as_is(&filter, args.filter.as_ref())
         }
     }
 }
@@ -193,8 +194,10 @@ where
     usize: ToSig<S>,
     SigVal<S, EmptyVal>: RadixKey + BitXor + BitXorAssign,
     SigVal<E::LocalSig, EmptyVal>: RadixKey + BitXor + BitXorAssign,
-    VFilter<usize, BitFieldVec<Box<[W]>>, S, E>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-    VFilter<str, BitFieldVec<Box<[W]>>, S, E>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    VFilter<usize, BitFieldVec<Box<[W]>>, S, E>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+    VFilter<str, BitFieldVec<Box<[W]>>, S, E>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     let mut pl = args.log.progress_logger();
     let mut builder = args
@@ -216,7 +219,7 @@ where
                 &mut pl,
             )?;
             check_num_keys(filter.len(), args.n)?;
-            unsafe { store(filter, args.filter.as_ref(), args.unaligned) }
+            store(filter, args.filter.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
             let filter = <VFilter<str, BitFieldVec<Box<[W]>>, S, E>>::try_par_new_with_builder(
@@ -225,7 +228,7 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(filter, args.filter.as_ref(), args.unaligned) }
+            store(filter, args.filter.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -236,13 +239,13 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(filter, args.filter.as_ref(), args.unaligned) }
+            store(filter, args.filter.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let filter = <VFilter<usize, BitFieldVec<Box<[W]>>, S, E>>::try_par_new_with_builder(
                 &keys, args.bits, builder, &mut pl,
             )?;
-            unsafe { store(filter, args.filter.as_ref(), args.unaligned) }
+            store(filter, args.filter.as_ref(), args.unaligned)
         }
     }
 }

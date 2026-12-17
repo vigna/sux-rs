@@ -7,6 +7,7 @@
 #![allow(clippy::collapsible_else_if)]
 use anyhow::{Result, bail};
 use clap::Parser;
+use epserde::checked::Checkable;
 use epserde::prelude::*;
 use sux::{
     bits::{BitVec, BitVecU},
@@ -67,10 +68,10 @@ fn main_with_types<S: Sig + Send + Sync, E: ShardEdge<S, 3>>(args: Args) -> Resu
 where
     str: ToSig<S>,
     usize: ToSig<S>,
-    CompVFunc<usize, BitVec<Box<[usize]>>, S, E>: Deserialize,
-    CompVFunc<str, BitVec<Box<[usize]>>, S, E>: Deserialize,
-    CompVFunc<usize, BitVecU<Box<[usize]>>, S, E>: Deserialize,
-    CompVFunc<str, BitVecU<Box<[usize]>>, S, E>: Deserialize,
+    CompVFunc<usize, BitVec<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    CompVFunc<str, BitVec<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    CompVFunc<usize, BitVecU<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    CompVFunc<str, BitVecU<Box<[usize]>>, S, E>: Deserialize + Checkable,
 {
     if let Some(ref filename) = args.filename {
         let (packed, packed_offsets) = {
@@ -80,7 +81,7 @@ where
 
         if args.unaligned {
             let mut func =
-                unsafe { CompVFunc::<str, BitVecU<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                CompVFunc::<str, BitVecU<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             if let Some(branchless) = args.branchless {
                 func.branchless(branchless)
             }
@@ -96,7 +97,7 @@ where
             });
         } else {
             let mut func =
-                unsafe { CompVFunc::<str, BitVec<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                CompVFunc::<str, BitVec<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             if let Some(branchless) = args.branchless {
                 func.branchless(branchless)
             }
@@ -114,7 +115,7 @@ where
     } else {
         if args.unaligned {
             let mut func =
-                unsafe { CompVFunc::<usize, BitVecU<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                CompVFunc::<usize, BitVecU<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             if let Some(branchless) = args.branchless {
                 func.branchless(branchless)
             }
@@ -129,7 +130,7 @@ where
             });
         } else {
             let mut func =
-                unsafe { CompVFunc::<usize, BitVec<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                CompVFunc::<usize, BitVec<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             if let Some(branchless) = args.branchless {
                 func.branchless(branchless)
             }

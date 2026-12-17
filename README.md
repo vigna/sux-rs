@@ -235,11 +235,11 @@ use epserde::prelude::*;
 use sux::bits::BitFieldVec;
 use sux::func::VFunc;
 
-let func = unsafe { VFunc::<str, BitFieldVec<Box<[usize]>>>::load_full("func") }?;
+let func = VFunc::<str, BitFieldVec<Box<[usize]>>>::load_full_checked("func")?;
 assert_eq!(func.get("first key"), 0);
 ```
 
-or map it into memory with `mmap` (requires the `mmap` feature).
+or map it into memory with `mmap_checked` (requires the `mmap` feature).
 
 [`RearCodedListStr`]: https://docs.rs/sux/latest/sux/dict/rear_coded_list/type.RearCodedListStr.html
 [`MappedRearCodedListStr`]: https://docs.rs/sux/latest/sux/dict/mapped_rear_coded_list/type.MappedRearCodedListStr.html

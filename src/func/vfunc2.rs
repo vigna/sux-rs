@@ -109,6 +109,7 @@ use value_traits::slices::SliceByValue;
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S)),
     epserde(bound(
         deser = "D::Value: for<'a> epserde::deser::DeserInner<DeserType<'a> = D::Value>, for<'a> <D as epserde::deser::DeserInner>::DeserType<'a>: SliceByValue<Value = D::Value>"

@@ -95,10 +95,10 @@
 //! // Store an unsorted list, as `rcl --unsorted --low-mem` does
 //! rear_coded_list::store_str::<_, _, false>(8, FromSlice::new(&words), &path)?;
 //!
-//! let rcl = unsafe { <RearCodedListStr<false>>::load_full(&path)? };
+//! let rcl = <RearCodedListStr<false>>::load_full_checked(&path)?;
 //! assert_eq!(rcl.get(1), "bar");
 //! // The default alias has SORTED = true, so the type check fails
-//! assert!(unsafe { <RearCodedListStr>::load_full(&path) }.is_err());
+//! assert!(<RearCodedListStr>::load_full_checked(&path).is_err());
 //! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -161,9 +161,7 @@
 //! let mut cursor = <AlignedCursor<Aligned16>>::new();
 //! rear_coded_list::serialize_str::<_, _, true>(4, FromSlice::new(&strings), &mut cursor)?;
 //! cursor.set_position(0);
-//! let rcl = unsafe {
-//!    <RearCodedListStr<true>>::deserialize_full(&mut cursor)?
-//! };
+//! let rcl = <RearCodedListStr<true>>::deserialize_full_checked(&mut cursor)?;
 //! assert_eq!(rcl.len(), 6);
 //! assert_eq!(rcl.get(0), "aa");
 //! assert_eq!(rcl.get(1), "aab");
@@ -251,7 +249,11 @@ struct Stats {
 ///
 /// [module documentation]: crate::dict::rear_coded_list
 #[derive(Debug, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[doc(alias = "front coding")]
 #[doc(alias = "prefix omission")]
@@ -1488,8 +1490,7 @@ mod epserde_impl {
         };
 
         info!("Serializing...");
-        // SAFETY: There is no padding
-        let written = unsafe { rear_coded_list.serialize(&mut writer)? };
+        let written = rear_coded_list.serialize_checked(&mut writer)?;
         info!("Completed.");
         Ok(written)
     }

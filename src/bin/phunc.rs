@@ -85,7 +85,7 @@ macro_rules! build {
                     &mut pl,
                 )?;
                 check_num_keys(func.len(), args.n)?;
-                unsafe { store(func, args.func.as_ref(), args.unaligned) }
+                store(func, args.func.as_ref(), args.unaligned)
             } else {
                 let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
                 let keys = buffer.keys();
@@ -93,7 +93,7 @@ macro_rules! build {
                 let func = <PHunc<PHastR<str, $seeds>, $values>>::try_par_new_with_builder(
                     &keys, &values, builder, &mut pl,
                 )?;
-                unsafe { store(func, args.func.as_ref(), args.unaligned) }
+                store(func, args.func.as_ref(), args.unaligned)
             }
         } else {
             let n = args.n.unwrap();
@@ -104,14 +104,14 @@ macro_rules! build {
                     builder,
                     &mut pl,
                 )?;
-                unsafe { store(func, args.func.as_ref(), args.unaligned) }
+                store(func, args.func.as_ref(), args.unaligned)
             } else {
                 let keys: Vec<usize> = (0..n).collect();
                 let values: Vec<_> = (0..n).map(value).collect();
                 let func = <PHunc<PHastR<usize, $seeds>, $values>>::try_par_new_with_builder(
                     &keys, &values, builder, &mut pl,
                 )?;
-                unsafe { store(func, args.func.as_ref(), args.unaligned) }
+                store(func, args.func.as_ref(), args.unaligned)
             }
         }
     }};

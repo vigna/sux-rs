@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use mem_dbg::{FlatType, MemSize};
@@ -97,8 +98,8 @@ fn build<D: SeedStoreBuild + MemSize + FlatType + TryIntoUnaligned + Send + Sync
     builder: PHastRBuilder,
 ) -> Result<()>
 where
-    PHastR<str, D>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-    PHastR<usize, D>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    PHastR<str, D>: Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+    PHastR<usize, D>: Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     let mut pl = args.log.progress_logger();
 
@@ -111,12 +112,12 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), args.n)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
             let keys = buffer.keys();
             let func = <PHastR<str, D>>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -126,11 +127,11 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let func = <PHastR<usize, D>>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }
@@ -145,8 +146,10 @@ fn build_signed<
 ) -> Result<()>
 where
     u64: PrimitiveNumberAs<W>,
-    SignedFunc<PHastR<str, D>, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-    SignedFunc<PHastR<usize, D>, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    SignedFunc<PHastR<str, D>, Box<[W]>>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+    SignedFunc<PHastR<usize, D>, Box<[W]>>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     let mut pl = args.log.progress_logger();
 
@@ -162,14 +165,14 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), args.n)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
             let keys = buffer.keys();
             let func = <SignedFunc<PHastR<str, D>, Box<[W]>>>::try_par_new_with_builder(
                 &keys, builder, &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -179,13 +182,13 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let func = <SignedFunc<PHastR<usize, D>, Box<[W]>>>::try_par_new_with_builder(
                 &keys, builder, &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }

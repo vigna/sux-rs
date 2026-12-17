@@ -7,6 +7,7 @@
 #![allow(clippy::collapsible_else_if)]
 use anyhow::Result;
 use clap::Parser;
+use epserde::checked::Checkable;
 use epserde::prelude::*;
 use sux::{
     bits::{BitFieldVec, BitFieldVecU},
@@ -97,8 +98,8 @@ where
     usize: ToSig<S>,
     u64: num_primitive::PrimitiveNumberAs<W>,
     Box<[W]>: BitFieldSlice<Value = W>,
-    VFilter<usize, Box<[W]>, S, E>: Deserialize,
-    VFilter<str, Box<[W]>, S, E>: Deserialize,
+    VFilter<usize, Box<[W]>, S, E>: Deserialize + Checkable,
+    VFilter<str, Box<[W]>, S, E>: Deserialize + Checkable,
 {
     if args.unaligned {
         log::warn!(
@@ -113,7 +114,7 @@ where
             pack_strings(&queries, args.n)
         };
 
-        let filter = unsafe { VFilter::<str, Box<[W]>, S, E>::load_full(&args.filter) }?;
+        let filter = VFilter::<str, Box<[W]>, S, E>::load_full_checked(&args.filter)?;
 
         bench(args.n, args.repeats, || {
             let mut u = 0usize;
@@ -127,7 +128,7 @@ where
         });
     } else {
         // No filename
-        let filter = unsafe { VFilter::<usize, Box<[W]>, S, E>::load_full(&args.filter) }?;
+        let filter = VFilter::<usize, Box<[W]>, S, E>::load_full_checked(&args.filter)?;
 
         bench(args.n, args.repeats, || {
             let mut u = 0usize;
@@ -153,10 +154,10 @@ where
     str: ToSig<S>,
     usize: ToSig<S>,
     u64: num_primitive::PrimitiveNumberAs<W>,
-    VFilter<usize, BitFieldVec<Box<[W]>>, S, E>: Deserialize,
-    VFilter<str, BitFieldVec<Box<[W]>>, S, E>: Deserialize,
-    VFilter<usize, BitFieldVecU<Box<[W]>>, S, E>: Deserialize,
-    VFilter<str, BitFieldVecU<Box<[W]>>, S, E>: Deserialize,
+    VFilter<usize, BitFieldVec<Box<[W]>>, S, E>: Deserialize + Checkable,
+    VFilter<str, BitFieldVec<Box<[W]>>, S, E>: Deserialize + Checkable,
+    VFilter<usize, BitFieldVecU<Box<[W]>>, S, E>: Deserialize + Checkable,
+    VFilter<str, BitFieldVecU<Box<[W]>>, S, E>: Deserialize + Checkable,
 {
     if let Some(ref filename) = args.filename {
         let (packed, packed_offsets) = {
@@ -166,7 +167,7 @@ where
 
         if args.unaligned {
             let filter =
-                unsafe { VFilter::<str, BitFieldVecU<Box<[W]>>, S, E>::load_full(&args.filter) }?;
+                VFilter::<str, BitFieldVecU<Box<[W]>>, S, E>::load_full_checked(&args.filter)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 for i in 0..args.n {
@@ -179,7 +180,7 @@ where
             });
         } else {
             let filter =
-                unsafe { VFilter::<str, BitFieldVec<Box<[W]>>, S, E>::load_full(&args.filter) }?;
+                VFilter::<str, BitFieldVec<Box<[W]>>, S, E>::load_full_checked(&args.filter)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 for i in 0..args.n {
@@ -194,7 +195,7 @@ where
     } else {
         if args.unaligned {
             let filter =
-                unsafe { VFilter::<usize, BitFieldVecU<Box<[W]>>, S, E>::load_full(&args.filter) }?;
+                VFilter::<usize, BitFieldVecU<Box<[W]>>, S, E>::load_full_checked(&args.filter)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 let mut key: usize = 0;
@@ -206,7 +207,7 @@ where
             });
         } else {
             let filter =
-                unsafe { VFilter::<usize, BitFieldVec<Box<[W]>>, S, E>::load_full(&args.filter) }?;
+                VFilter::<usize, BitFieldVec<Box<[W]>>, S, E>::load_full_checked(&args.filter)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 let mut key: usize = 0;

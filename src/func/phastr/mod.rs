@@ -159,7 +159,12 @@ pub type Remap = EliasFano<usize, SelectAdaptConst<BitVec<Box<[usize]>>, Box<[us
 #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
 #[mem_size(flat)]
 #[repr(C)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(zero_copy))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan),
+    epserde(zero_copy)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LevelParams {
     /// The number of buckets (always odd).
@@ -379,10 +384,9 @@ impl LevelParams {
 /// }
 ///
 /// let file = tempfile::NamedTempFile::new()?;
-/// // SAFETY: the function was built by its constructor
-/// unsafe { phf.store(file.path()) }?;
-/// // SAFETY: the file contains a serialized PHastR<str>
-/// let mapped = unsafe { <PHastR<str>>::mmap(file.path(), Flags::empty()) }?;
+/// phf.store_checked(file.path())?;
+/// // SAFETY: the file is not modified while it is mapped
+/// let mapped = unsafe { <PHastR<str>>::mmap_checked(file.path(), Flags::empty()) }?;
 /// let mapped = mapped.uncase();
 /// for key in &keys {
 ///     assert_eq!(mapped.get(key.as_str()), phf.get(key.as_str()));
@@ -390,10 +394,8 @@ impl LevelParams {
 ///
 /// // After conversion to unaligned reads, the type changes
 /// let phf = phf.try_into_unaligned()?;
-/// // SAFETY: the function was built by its constructor
-/// unsafe { phf.store(file.path()) }?;
-/// // SAFETY: the file contains a serialized Unaligned<PHastR<str>>
-/// let loaded = unsafe { <Unaligned<PHastR<str>>>::load_full(file.path()) }?;
+/// phf.store_checked(file.path())?;
+/// let loaded = <Unaligned<PHastR<str>>>::load_full_checked(file.path())?;
 /// for key in &keys {
 ///     assert_eq!(loaded.get(key.as_str()), phf.get(key.as_str()));
 /// }
@@ -450,7 +452,12 @@ impl LevelParams {
 #[doc(alias = "minimal")]
 #[doc(alias = "perfect")]
 #[derive(MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(phantom(K)))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
+    epserde(phantom(K))
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PHastR<K: ?Sized, D = Box<[u8]>, P = Box<[LevelParams]>, R = Remap> {
     /// The seed used to compute signatures.

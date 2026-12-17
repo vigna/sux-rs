@@ -108,7 +108,11 @@ use std::ops::Index;
 /// [Broadword Implementation of Rank/Select Queries]: https://link.springer.com/chapter/10.1007/978-3-540-68552-4_12
 /// [`bsuccinct`]: https://github.com/beling/bsuccinct-rs/
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(crate::traits::Backend, target = "small_counters")]
 #[delegate(Index<usize>, target = "small_counters")]

@@ -8,6 +8,7 @@ use std::ops::{BitXor, BitXorAssign};
 
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use mem_dbg::{FlatType, MemSize};
@@ -125,8 +126,8 @@ where
     usize: ToSig<S>,
     SigVal<S, usize>: RadixKey,
     SigVal<E::LocalSig, usize>: BitXor + BitXorAssign,
-    Func<str, S, E>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-    Func<usize, S, E>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    Func<str, S, E>: Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+    Func<usize, S, E>: Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     check_func_num_keys::<S, E>(args.n, args.sharding.shard_edge.full_sigs_option())?;
     let mut pl = args.log.progress_logger();
@@ -144,7 +145,7 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), args.n)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             // Parallel: read all keys into a single buffer for cache-friendly
             // access during signature hashing
@@ -153,7 +154,7 @@ where
             let values: Vec<usize> = (0..keys.len()).collect();
             let func =
                 <Func<str, S, E>>::try_par_new_with_builder(&keys, &values, builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -164,13 +165,13 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let values: Vec<usize> = (0..n).collect();
             let func =
                 <Func<usize, S, E>>::try_par_new_with_builder(&keys, &values, builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }
@@ -185,8 +186,10 @@ where
     usize: ToSig<S>,
     SigVal<S, usize>: RadixKey,
     SigVal<E::LocalSig, usize>: BitXor + BitXorAssign,
-    Signed<str, S, E, W>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-    Signed<usize, S, E, W>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    Signed<str, S, E, W>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+    Signed<usize, S, E, W>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     check_func_num_keys::<S, E>(args.n, args.sharding.shard_edge.full_sigs_option())?;
     let mut pl = args.log.progress_logger();
@@ -203,12 +206,12 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), args.n)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
             let func =
                 <Signed<str, S, E, W>>::try_par_new_with_builder(&buffer.keys(), builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -218,11 +221,11 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let func = <Signed<usize, S, E, W>>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }

@@ -188,16 +188,12 @@ fn test_signed_phastr_mapped_query() -> Result<()> {
     let func = MySignedPHastR::try_new(FromCloneableIntoIterator::from(0..n), no_logs![])?;
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    // SAFETY: func was built by its safe constructor, so all epserde
-    // representation invariants hold.
-    unsafe {
-        func.serialize(&mut cursor).expect("Could not serialize");
-    }
+    func.serialize_checked(&mut cursor)
+        .expect("Could not serialize");
     let len = cursor.len();
     cursor.set_position(0);
-    // SAFETY: we just serialized a valid MySignedPHastR into this buffer.
     let mapped =
-        unsafe { <MySignedPHastR>::read_mem(&mut cursor, len).expect("Could not deserialize") };
+        <MySignedPHastR>::read_mem_checked(&mut cursor, len).expect("Could not deserialize");
     let mapped = mapped.uncase();
     check(n, |i| mapped.get(i));
     for i in 0..n {

@@ -1,5 +1,20 @@
 # Change Log
 
+## [0.15.7] - 2026-12-17
+
+### New
+
+- Support for ε-serde 0.13.3 checked mehods.
+
+### Improved
+
+- `PHastR` construction is slightly faster (about 2% with the default
+  parameters, and up to 7% with smaller buckets or fewer layouts): the free
+  rotations that can have minimum cost are found using the carries of a sum,
+  rather than by sorting the rotations at which some key wraps around the end
+  of its slice, and just those rotations are considered also when the best one
+  maps two keys to the same slot. The functions built are the same.
+
 ## [0.15.6] - 2026-12-05
 
 ### New

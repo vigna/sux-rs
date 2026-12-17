@@ -83,7 +83,11 @@ use std::ops::Index;
 /// [Gog and Petri's reverse ordering of relative counters]: https://doi.org/10.1002/spe.2198
 /// [backend]: Backend
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(Index<usize>, target = "bits")]
 #[delegate(crate::traits::Backend, target = "bits")]
@@ -122,6 +126,7 @@ impl<B: Backend + AsRef<[B::Word]>, C> AsRef<[B::Word]> for Rank9<B, C> {
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan),
     repr(C),
     epserde(zero_copy)
 )]

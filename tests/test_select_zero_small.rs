@@ -435,18 +435,13 @@ fn test_select_zero_small_mapped_query() {
     let sel = Owned::new(RankSmall::<64, 2, 9, _>::new(bits));
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    // SAFETY: sel was built by its safe constructor, so all epserde
-    // representation invariants hold.
-    unsafe {
-        sel.serialize(&mut cursor).expect("Could not serialize");
-    }
+    sel.serialize_checked(&mut cursor)
+        .expect("Could not serialize");
     let cursor_len = cursor.len();
     cursor.set_position(0);
     // Zero-copy deserialization borrows the inventory as &[u32]/&[usize]; the
     // mapped structure must still answer select_zero queries.
-    // SAFETY: we just serialized a valid Owned into this buffer.
-    let mapped =
-        unsafe { <Owned>::read_mem(&mut cursor, cursor_len).expect("Could not deserialize") };
+    let mapped = <Owned>::read_mem_checked(&mut cursor, cursor_len).expect("Could not deserialize");
     let mapped = mapped.uncase();
     for (i, &p) in pos.iter().enumerate() {
         assert_eq!(mapped.select_zero(i), Some(p));

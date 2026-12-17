@@ -526,12 +526,10 @@ fn test_epserde() -> Result<()> {
             let values: Vec<u64> = keys.iter().map(|&k| value(k)).collect();
             let func = <$t>::try_par_new(&keys, &values, no_logs![])?;
             let mut cursor = <AlignedCursor<Aligned64>>::new();
-            // SAFETY: func was built by its constructor
-            unsafe { func.serialize(&mut cursor) }?;
+            func.serialize_checked(&mut cursor)?;
             let len = cursor.len();
             cursor.set_position(0);
-            // SAFETY: we just serialized a valid structure into this buffer
-            let case = unsafe { <$t>::read_mem(&mut cursor, len) }?;
+            let case = <$t>::read_mem_checked(&mut cursor, len)?;
             let des = case.uncase();
             assert_eq!(des.len(), keys.len());
             for (key, &value) in keys.iter().zip(&values) {

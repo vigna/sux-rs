@@ -332,7 +332,11 @@ pub type EfSeqDict<V = usize> = EliasFano<
 /// [`iter_from`]: EliasFano::iter_from
 /// [`iter`]: EliasFano::iter
 #[derive(Debug, Clone, Hash, MemSize, MemDbg, value_traits::Subslices)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[value_traits_subslices(bound = "V: Word + PrimitiveNumberAs<usize>")]
 #[value_traits_subslices(bound = "H: AsRef<[usize]> + SelectUnchecked")]

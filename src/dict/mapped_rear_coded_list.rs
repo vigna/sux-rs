@@ -125,11 +125,11 @@
 //!
 //! let dir = tempfile::tempdir()?;
 //! let path = dir.path().join("words.mrcl");
-//! unsafe { mrcl.store(&path)? };
-//! let mrcl = unsafe { <MappedRearCodedListStr<false>>::load_full(&path)? };
+//! mrcl.store_checked(&path)?;
+//! let mrcl = <MappedRearCodedListStr<false>>::load_full_checked(&path)?;
 //! assert_eq!(mrcl.get(0), "bar");
 //! // The default alias has SORTED = true, so the type check fails
-//! assert!(unsafe { <MappedRearCodedListStr>::load_full(&path) }.is_err());
+//! assert!(<MappedRearCodedListStr>::load_full_checked(&path).is_err());
 //! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -192,7 +192,12 @@ use value_traits::slices::SliceByValue;
 /// [`from_parts`]: MappedRearCodedList::from_parts
 /// [module documentation]: crate::dict::mapped_rear_coded_list
 #[derive(Debug, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(phantom(I, O)))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
+    epserde(phantom(I, O))
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 // The default bounds would require I: Deserialize, which fails for I = str
 #[cfg_attr(

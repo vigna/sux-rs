@@ -217,7 +217,11 @@ fn padding_bits(len: usize, bits_per_word: usize) -> usize {
 /// [`bit_vec!`]: macro@crate::bits::bit_vec
 /// [module documentation]: mod@crate::bits::bit_vec
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(crate::traits::Backend, target = "bits")]
 pub struct BitVec<B = Vec<usize>> {
@@ -1431,7 +1435,11 @@ impl<B: Backend<Word: Word + SelectInWord> + AsRef<[B::Word]>> SelectZeroHinted 
 /// [`From` implementation]: #impl-From%3CBitVecU%3CBox%3C%5BW%5D%3E%3E%3E-for-BitVec%3CBox%3C%5BW%5D%3E%3E
 /// [`TryIntoUnaligned`]: crate::traits::TryIntoUnaligned
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(Index<usize>, target = "0")]
 #[delegate(crate::traits::Backend, target = "0")]

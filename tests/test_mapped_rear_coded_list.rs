@@ -83,18 +83,16 @@ mod tests {
         }
 
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        let schema = unsafe { mrcl.serialize_with_schema(&mut cursor)? };
+        let schema = mrcl.serialize_with_schema_checked(&mut cursor)?;
         println!("{}", schema.to_csv());
 
         let cursor_len = cursor.len();
         cursor.set_position(0);
-        let c = unsafe {
-            <MappedRearCodedList<str, String, Box<[u8]>, Box<[usize]>, Box<[usize]>, SORTED>>::read_mmap(
-                &mut cursor,
-                cursor_len,
-                epserde::deser::Flags::empty(),
-            )?
-        };
+        let c = <MappedRearCodedList<str, String, Box<[u8]>, Box<[usize]>, Box<[usize]>, SORTED>>::read_mmap_checked(
+            &mut cursor,
+            cursor_len,
+            epserde::deser::Flags::empty(),
+        )?;
         let c = c.uncase();
         assert_eq!(c.len(), len);
 

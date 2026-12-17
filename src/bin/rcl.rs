@@ -72,12 +72,8 @@ fn compress<R: Read, const SORTED: bool>(
     let dst_file = std::fs::File::create(dest.borrow())
         .with_context(|| format!("cannot create file '{}'", dest.borrow()))?;
     let mut dst_file = std::io::BufWriter::new(dst_file);
-    // SAFETY: rcl was built by RearCodedListBuilder, so all serialized
-    // representation invariants are established by safe construction.
-    unsafe {
-        rcl.serialize(&mut dst_file)
-            .context("cannot serialize rear-coded list")?
-    };
+    rcl.serialize_checked(&mut dst_file)
+        .context("cannot serialize rear-coded list")?;
     std::io::Write::flush(&mut dst_file).context("cannot flush serialized rear-coded list")?;
     Ok(())
 }

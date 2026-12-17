@@ -474,7 +474,11 @@ forward_hinted!(SelectZeroHinted::select_zero_hinted(rank) for &T, &mut T, Box<T
 /// [this module]: crate::traits::rank_sel
 /// [`SelectAdapt`]: crate::rank_sel::SelectAdapt
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(Index<usize>, target = "bits")]
 #[delegate(crate::traits::Backend, target = "bits")]

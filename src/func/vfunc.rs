@@ -135,7 +135,12 @@ use std::borrow::Borrow;
 /// [`LcpMmphf`]: crate::func::LcpMmphf
 #[doc(alias("static", "function", "retrieval"))]
 #[derive(Debug, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(phantom(K, S)))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
+    epserde(phantom(K, S))
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VFunc<K: ?Sized, D, S = [u64; 2], E = FuseAug3Shards> {
     pub(crate) shard_edge: E,

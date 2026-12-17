@@ -762,9 +762,12 @@ struct Sweep<'a, S: PartSource, T: SweepSeed> {
     /// The base-2 logarithms of the distances of slots from the origin of
     /// their bucket, with [`LOG2_FRACTION`] fractional bits.
     log2: Box<[u32]>,
-    /// The rotations at which some key of the bucket being searched wraps
-    /// around the end of its slice.
-    back: Vec<u32>,
+    /// The rotations of a layout, as a bit mask, at which some key of the
+    /// bucket being searched wraps around the end of its slice, and rotation
+    /// 0 (see [`prune`]).
+    ///
+    /// [`prune`]: Self::prune
+    wraps: Box<[u64]>,
 }
 
 impl<'a, S: PartSource, T: SweepSeed> Sweep<'a, S, T> {
@@ -807,7 +810,7 @@ impl<'a, S: PartSource, T: SweepSeed> Sweep<'a, S, T> {
             log2: (0..=max_distance)
                 .map(|d| ((d.max(1) as f64).log2() * (1u64 << LOG2_FRACTION) as f64).round() as u32)
                 .collect(),
-            back: Vec::with_capacity(64),
+            wraps: vec![0; rings.len.div_ceil(64)].into_boxed_slice(),
         }
     }
 
@@ -1031,44 +1034,56 @@ impl<'a, S: PartSource, T: SweepSeed> Sweep<'a, S, T> {
         }
     }
 
-    /// Returns the seed of minimum cost among the free rotations of the
-    /// bucket being searched, as [`search`] does, when there are many free
-    /// rotations.
+    /// Removes from `free` the free rotations of the bucket being searched
+    /// that need not be considered, leaving for each layout at most one
+    /// rotation more than the keys of the bucket.
     ///
-    /// In a layout the cost increases with the rotation, except at the
-    /// rotations at which some key wraps around the end of its slice: between
-    /// two such rotations only the first free one can be the best one (the
-    /// same observation is used by `ShiftOnlyProdWrapped` in the `ph` crate).
+    /// The rotations at which some key wraps around the end of its slice
+    /// divide the rotations of a layout into intervals. In an interval all
+    /// keys move by the same amount, so the cost does not decrease with the
+    /// rotation, and two keys are mapped to the same slot either by all
+    /// rotations or by none. Thus, we keep just the first free rotation of
+    /// each interval: no other one has a smaller cost, and if the first one
+    /// maps two keys to the same slot, so do the other ones.
+    #[inline(never)]
+    fn prune(&mut self) {
+        let (n, layouts) = (self.rings.len, self.rings.layouts);
+        for (r, free) in self.free.chunks_exact_mut(n.div_ceil(64)).enumerate() {
+            self.wraps.fill(0);
+            self.wraps[0] = 1;
+            for ring_key in self.ring_keys.chunks_exact(layouts) {
+                // A key with ring position zero never wraps around, and
+                // yields rotation 0
+                let j = (n - ring_key[r] as u32 as usize) & (n - 1);
+                self.wraps[j / 64] |= 1 << (j % 64);
+            }
+            first_free(free, &self.wraps);
+        }
+    }
+
+    /// Returns the index of the bit in `free` of the free rotation of minimum
+    /// [cost] of the bucket being searched, as [`search`] does, when there are
+    /// many free rotations: we consider only those kept by [`prune`].
     ///
+    /// [cost]: Self::cost
     /// [`search`]: Self::search
+    /// [`prune`]: Self::prune
     #[inline(never)]
     fn search_many(&mut self) -> usize {
+        self.prune();
         let rings = self.rings;
-        let n = rings.len;
-        let words = n.div_ceil(64);
+        let ring_bits = 64 * rings.len.div_ceil(64);
         let mut best = (u64::MAX, 0);
-        for r in 0..rings.layouts {
-            let free = &self.free[r * words..][..words];
-            self.back.clear();
-            self.back.extend(
-                self.ring_keys
-                    .chunks_exact(rings.layouts)
-                    .map(|ring_key| ring_key[r] as u32 as usize)
-                    .filter(|&x| x != 0)
-                    .map(|x| (n - x) as u32),
-            );
-            self.back.sort_unstable();
-            self.back.dedup();
-            let mut begin = 0;
-            for i in 0..=self.back.len() {
-                let end = self.back.get(i).map_or(n, |&x| x as usize);
-                if let Some(j) = next_set(free, begin, end) {
-                    // SAFETY: search checked the ring keys of the bucket
-                    // being searched using the rings of this sweep
-                    let cost = unsafe { Self::cost(&rings, &self.log2, &self.ring_keys, r, j) };
-                    best = best.min((cost, r * 64 * words + j));
-                }
-                begin = end;
+        for (i, &word) in self.free.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let bit = i * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                let (r, j) = (bit / ring_bits, bit % ring_bits);
+                // SAFETY: search checked the ring keys of the bucket being
+                // searched using the rings of this sweep
+                let cost = unsafe { Self::cost(&rings, &self.log2, &self.ring_keys, r, j) };
+                best = best.min((cost, bit));
             }
         }
         best.1
@@ -1115,12 +1130,13 @@ impl<'a, S: PartSource, T: SweepSeed> Sweep<'a, S, T> {
     /// slot, which happens for about 1.5% of the buckets with the default
     /// parameters. More than half of the times the next rotation in order
     /// of cost is suitable, and a few attempts are almost always enough:
-    /// thus, after computing the costs of the remaining free rotations, we
-    /// find the first [`SELECTIONS`] candidates by scanning, and we sort the
-    /// other ones only if all of them fail.
+    /// thus, after computing the costs of the remaining free rotations kept by
+    /// [`prune`], we find the first [`SELECTIONS`] candidates by scanning, and
+    /// we sort the other ones only if all of them fail.
     ///
     /// [cost]: Self::cost
     /// [`search`]: Self::search
+    /// [`prune`]: Self::prune
     #[cold]
     #[inline(never)]
     fn search_distinct(&mut self, keys: &[u64], failed: usize) -> usize {
@@ -1133,6 +1149,11 @@ impl<'a, S: PartSource, T: SweepSeed> Sweep<'a, S, T> {
         }
         let rings = self.rings;
         let ring_bits = 64 * rings.len.div_ceil(64);
+        // We prune before removing the failed rotation: otherwise, it would be
+        // replaced by the next free rotation of its interval, which fails,
+        // too. If search_many has already pruned the free rotations, pruning
+        // them again has no effect.
+        self.prune();
         self.free[failed / 64] &= !(1 << (failed % 64));
         // The remaining free rotations, each with its cost
         let free = self.free.iter().map(|w| w.count_ones() as usize).sum();
@@ -1427,21 +1448,54 @@ fn has_equal_sigs(sigs: &[u64]) -> bool {
     }
 }
 
-/// Returns the index of the first bit set in `bits` in the range
-/// [`begin` . . `end`), if any.
+/// Given a bit mask whose ones are the starts of consecutive intervals, keeps
+/// just the first bit set in `free` of each interval, if any; the bits
+/// preceding the first start are cleared.
+///
+/// We add to the complement of `free` its bits at the starts: a start that is
+/// not free generates a carry, which is propagated by the following bits that
+/// are not free and stops at the first free bit, where both addends are zero,
+/// so the bit of the sum is one. A carry out of a word is an interval
+/// whose first free bit has not been found yet, so it continues as a start in
+/// the next word.
 #[inline(always)]
-fn next_set(bits: &[u64], begin: usize, end: usize) -> Option<usize> {
-    let mut w = begin / 64;
-    let mut word = bits[w] & (!0 << (begin % 64));
-    loop {
-        if word != 0 {
-            let j = w * 64 + word.trailing_zeros() as usize;
-            return (j < end).then_some(j);
+fn first_free(free: &mut [u64], starts: &[u64]) {
+    let mut carry = false;
+    for (free, &starts) in free.iter_mut().zip(starts) {
+        let starts = starts | carry as u64;
+        let blocked = !*free;
+        let sum;
+        (sum, carry) = blocked.overflowing_add(blocked & starts);
+        *free &= starts | sum;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks [`first_free`] on all pairs of 8-bit masks, both within a word
+    /// and across two words, against a bit-by-bit computation.
+    #[test]
+    fn test_first_free() {
+        for shift in [0, 60] {
+            let words = |mask: u128| [(mask << shift) as u64, ((mask << shift) >> 64) as u64];
+            for starts in 0..1 << 8 {
+                for free in 0..1 << 8 {
+                    let mut expected = 0;
+                    let mut searching = false;
+                    for i in 0..8 {
+                        searching |= starts & (1 << i) != 0;
+                        if searching && free & (1 << i) != 0 {
+                            expected |= 1 << i;
+                            searching = false;
+                        }
+                    }
+                    let mut result = words(free);
+                    first_free(&mut result, &words(starts));
+                    assert_eq!(result, words(expected));
+                }
+            }
         }
-        w += 1;
-        if w * 64 >= end {
-            return None;
-        }
-        word = bits[w];
     }
 }

@@ -53,7 +53,11 @@ pub type SparsePartialArray<T> = PartialArray<T, SparseIndex<Box<[usize]>>>;
 /// [`Succ`]: crate::traits::Succ
 #[doc(hidden)]
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SparseIndex<D, L = BitFieldVec<Box<[u64]>>, I = Box<[usize]>> {
     ef: EliasFano<u64, SelectZeroAdaptConst<BitVec<D>, I>, L>,
@@ -395,7 +399,7 @@ impl<T> PartialArrayBuilder<T, EliasFanoBuilder<u64>> {
 /// [module documentation]: crate::array
 /// [`array`]: crate::array
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(checkable))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PartialArray<T, P, V = Box<[T]>> {
     index: P,

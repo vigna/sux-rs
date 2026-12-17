@@ -169,7 +169,11 @@ use std::hash::Hash;
 /// [Huffman code]: crate::func::codec::HuffmanConf
 /// [ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to Trillions of Keys]: https://arxiv.org/abs/2503.18397
 #[derive(Debug, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(
     feature = "epserde",
     epserde(bound(

@@ -127,7 +127,11 @@ use std::ops::{Deref, Index};
 /// [`SelectAdapt`]: super::SelectAdapt
 /// [Broadword Implementation of Rank/Select Queries]: https://link.springer.com/chapter/10.1007/978-3-540-68552-4_12
 #[derive(Debug, Clone, MemSize, MemDbg, Delegate)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[delegate(Index<usize>, target = "rank9")]
 #[delegate(crate::traits::Backend, target = "rank9")]

@@ -70,7 +70,11 @@ use xxhash_rust::xxh3;
 /// with no allocation.
 #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
 #[mem_size(flat)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IntBitPrefix<K> {
     /// The original integer value.
@@ -1327,6 +1331,7 @@ pub(crate) use build::{
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S0, S1))
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1418,7 +1423,11 @@ where
 /// VFunc). At query time, signatures are computed directly from the key
 /// bytes, avoiding any allocation.
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BitPrefix {
     bytes: Vec<u8>,
@@ -1549,6 +1558,7 @@ impl<S: Sig> ToSig<S> for BitPrefix {
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S0, S1))
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

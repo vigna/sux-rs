@@ -499,10 +499,9 @@ fn test_mmap_mem_size() -> Result<()> {
     let keys: Vec<u64> = (0..1_000_000).collect();
     let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![])?;
     let file = tempfile::NamedTempFile::new()?;
-    // SAFETY: phf was built by its constructor
-    unsafe { phf.store(file.path()) }?;
+    phf.store_checked(file.path())?;
     // SAFETY: we just stored a valid structure into the file
-    let case = unsafe { <PHastR<u64>>::mmap(file.path(), Flags::empty()) }?;
+    let case = unsafe { <PHastR<u64>>::mmap_checked(file.path(), Flags::empty()) }?;
     let mapped = case.uncase();
     let owned_size = phf.mem_size(SizeFlags::default());
     let mapped_size = mapped.mem_size(SizeFlags::default());
@@ -568,12 +567,10 @@ fn test_epserde() -> Result<()> {
             let keys: Vec<u64> = (0..200_000).collect();
             let phf: $t = $phf(&keys)?;
             let mut cursor = <AlignedCursor<Aligned64>>::new();
-            // SAFETY: phf was built by its constructor
-            unsafe { phf.serialize(&mut cursor) }?;
+            phf.serialize_checked(&mut cursor)?;
             let len = cursor.len();
             cursor.set_position(0);
-            // SAFETY: we just serialized a valid structure into this buffer
-            let case = unsafe { <$t>::read_mem(&mut cursor, len) }?;
+            let case = <$t>::read_mem_checked(&mut cursor, len)?;
             let des: &PHastR<u64, $deser_d, &[LevelParams], DeserRemap<'_, $low_bits>> =
                 case.uncase();
             assert_eq!(des.len(), keys.len());

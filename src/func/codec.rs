@@ -29,7 +29,12 @@ use std::hash::Hash;
 #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
 #[mem_size(flat)]
 #[repr(C)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(zero_copy))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan),
+    epserde(zero_copy)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BlockInfo {
     /// Cumulative number of symbols up to and including this length block.
@@ -455,7 +460,12 @@ impl<W: PrimitiveInteger + Hash> Coder<W> for HuffmanCoder<W> {
 /// length blocks (`> 3` ⇒ branchless). Use [`Self::branchless`]
 /// to override.
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(full_copy(W)))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
+    epserde(full_copy(W))
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HuffmanDecoder<W> {
     /// For each length block, one past the last canonical codeword in

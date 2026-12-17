@@ -894,7 +894,12 @@ mod fuse {
     /// [Raptor Codes]: https://doi.org/10.1561/0100000060
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct FuseAug3Shards {
         shard_bits_shift: u32,
@@ -1151,7 +1156,12 @@ mod fuse {
     /// [experimentally derived smaller factor]: Self::c
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     pub struct Fuse3NoShards {
@@ -1456,7 +1466,12 @@ mod fuse {
     /// [ε-cost sharded]: https://arxiv.org/abs/2503.18397
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct Fuse3Shards {
         shard_bits_shift: u32,
@@ -1812,7 +1827,12 @@ mod fuse {
     /// [ε-cost sharded]: https://arxiv.org/abs/2503.18397
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     pub struct FuseAug3FullSigs(FuseAug3Shards);
@@ -1966,7 +1986,12 @@ mod fuse {
     /// [`CompVFunc`]: crate::func::CompVFunc
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     pub struct Fuse3FullSigs(Fuse3Shards);
@@ -2095,7 +2120,12 @@ mod fuse {
     )]
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct FuseLge3Shards {
         shard_bits_shift: u32,
@@ -2215,7 +2245,12 @@ mod fuse {
     )]
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     pub struct FuseLge3FullSigs(FuseLge3Shards);
@@ -2547,7 +2582,12 @@ mod mwhc {
     /// [MWHC construction]: https://doi.org/10.1093/comjnl/39.6.547
     #[derive(Debug, Clone, Copy, MemSize, MemDbg, Default)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct Mwhc3NoShards {
         // One third of the number of vertices in a shard
@@ -2673,7 +2713,12 @@ mod mwhc {
     /// [ε-cost sharded]: https://arxiv.org/abs/2503.18397
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
-    #[cfg_attr(feature = "epserde", derive(epserde::Epserde), epserde(deep_copy))]
+    #[cfg_attr(
+        feature = "epserde",
+        derive(epserde::Epserde),
+        epserde(checkable, no_bit_scan, no_utf8_scan),
+        epserde(deep_copy)
+    )]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct Mwhc3Shards {
         // One third of the number of vertices in a shard

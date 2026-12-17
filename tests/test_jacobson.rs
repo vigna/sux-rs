@@ -294,18 +294,19 @@ fn test_epserde() {
 
     // Serialize
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        bp.serialize(&mut cursor).expect("Could not serialize");
+        bp.serialize_checked(&mut cursor)
+            .expect("Could not serialize");
     }
 
     let buf_len = cursor.len();
     cursor.set_position(0);
 
     // Deserialize
-    let bp2 = unsafe {
+    let bp2 = {
         use epserde::deser::Deserialize;
-        <JacobsonBalParen>::read_mem(&mut cursor, buf_len).expect("Could not deserialize")
+        <JacobsonBalParen>::read_mem_checked(&mut cursor, buf_len).expect("Could not deserialize")
     };
     let bp2 = bp2.uncase();
 

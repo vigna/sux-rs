@@ -262,15 +262,17 @@ fn test_serialize_strings() {
     let array = builder.build();
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        array.serialize(&mut cursor).expect("Could not serialize")
+        array
+            .serialize_checked(&mut cursor)
+            .expect("Could not serialize")
     };
 
     cursor.set_position(0);
-    let array2 = unsafe {
+    let array2 = {
         use epserde::deser::Deserialize;
-        <partial_array::SparsePartialArray<String>>::deserialize_full(&mut cursor)
+        <partial_array::SparsePartialArray<String>>::deserialize_full_checked(&mut cursor)
             .expect("Could not deserialize")
     };
 
@@ -289,15 +291,17 @@ fn test_serialize_strings() {
     let array = builder.build();
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        array.serialize(&mut cursor).expect("Could not serialize")
+        array
+            .serialize_checked(&mut cursor)
+            .expect("Could not serialize")
     };
 
     cursor.set_position(0);
-    let array2 = unsafe {
+    let array2 = {
         use epserde::deser::Deserialize;
-        <partial_array::DensePartialArray<String>>::deserialize_full(&mut cursor)
+        <partial_array::DensePartialArray<String>>::deserialize_full_checked(&mut cursor)
             .expect("Could not deserialize")
     };
 
@@ -323,16 +327,18 @@ fn test_serialize() {
     let array = builder.build();
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        array.serialize(&mut cursor).expect("Could not serialize")
+        array
+            .serialize_checked(&mut cursor)
+            .expect("Could not serialize")
     };
 
     let len = cursor.len();
     cursor.set_position(0);
-    let array2 = unsafe {
+    let array2 = {
         use epserde::deser::Deserialize;
-        <partial_array::SparsePartialArray<u32>>::read_mem(&mut cursor, len)
+        <partial_array::SparsePartialArray<u32>>::read_mem_checked(&mut cursor, len)
             .expect("Could not deserialize")
     };
     let array2 = array2.uncase();
@@ -352,16 +358,18 @@ fn test_serialize() {
     let array = builder.build();
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        array.serialize(&mut cursor).expect("Could not serialize")
+        array
+            .serialize_checked(&mut cursor)
+            .expect("Could not serialize")
     };
 
     let len = cursor.len();
     cursor.set_position(0);
-    let array2 = unsafe {
+    let array2 = {
         use epserde::deser::Deserialize;
-        <partial_array::DensePartialArray<u32>>::read_mem(&mut cursor, len)
+        <partial_array::DensePartialArray<u32>>::read_mem_checked(&mut cursor, len)
             .expect("Could not deserialize")
     };
     let array2 = array2.uncase();

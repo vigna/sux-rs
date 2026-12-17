@@ -356,19 +356,19 @@ fn test_epserde() -> Result<()> {
         let ef = unsafe { efb.build().map_high_bits(SelectAdaptConst::<_, _>::new) };
 
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        let schema = unsafe { ef.serialize_with_schema(&mut cursor) }?;
+        let schema = ef.serialize_with_schema_checked(&mut cursor)?;
         println!("{}", schema.to_csv());
 
         let len = cursor.len();
         cursor.set_position(0);
-        let c = unsafe {
+        let c = {
             use epserde::deser::Deserialize;
 
             <EliasFano<
                 u64,
                 SelectAdaptConst<BitVec<Box<[usize]>>, Box<[usize]>>,
                 BitFieldVec<Box<[u64]>>,
-            >>::read_mmap(&mut cursor, len, epserde::deser::Flags::empty())
+            >>::read_mmap_checked(&mut cursor, len, epserde::deser::Flags::empty())
         }?;
 
         for i in 0..n {

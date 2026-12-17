@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use dsi_progress_logger::{ProgressLog, ProgressLogger};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use rand::rngs::SmallRng;
@@ -270,11 +271,7 @@ pub fn pack_strings(queries: &[String], n: usize) -> (Vec<u8>, Vec<usize>) {
 /// users know which type to use to load it. If `unaligned` is true, the
 /// structure is converted with [`TryIntoUnaligned::try_into_unaligned`]
 /// before storing it.
-///
-/// # Safety
-///
-/// See [`store_as_is`].
-pub unsafe fn store<F: Serialize + TryIntoUnaligned<Unaligned: Serialize>>(
+pub fn store<F: Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>>(
     structure: F,
     path: Option<impl AsRef<Path>>,
     unaligned: bool,
@@ -286,9 +283,9 @@ pub unsafe fn store<F: Serialize + TryIntoUnaligned<Unaligned: Serialize>>(
         // We log the type using the Unaligned alias, which is shorter than the
         // unaligned type and is what users write to load the structure
         let name = format!("Unaligned<{}>", short_type_name::<F>());
-        unsafe { store_named(&structure.try_into_unaligned()?, path, &name) }
+        store_named(&structure.try_into_unaligned()?, path, &name)
     } else {
-        unsafe { store_named(&structure, path, &short_type_name::<F>()) }
+        store_named(&structure, path, &short_type_name::<F>())
     }
 }
 
@@ -297,34 +294,26 @@ pub unsafe fn store<F: Serialize + TryIntoUnaligned<Unaligned: Serialize>>(
 /// The full name of the type of the stored structure is logged, so that
 /// users know which type to use to load it. Use this function for structures
 /// that have no unaligned form; otherwise, use [`store`].
-///
-/// # Safety
-///
-/// Serialization with ε-serde writes padding bytes, which are
-/// uninitialized: the caller must ensure that the padding bytes of the
-/// stored structure are never read (see [`Serialize`]).
-pub unsafe fn store_as_is<F: Serialize>(
+pub fn store_as_is<F: Serialize + Checkable>(
     structure: &F,
     path: Option<impl AsRef<Path>>,
 ) -> Result<()> {
     match path {
-        Some(path) => unsafe { store_named(structure, path, &short_type_name::<F>()) },
+        Some(path) => store_named(structure, path, &short_type_name::<F>()),
         None => Ok(()),
     }
 }
 
 /// Stores a structure with ε-serde, logging the given type name.
-///
-/// # Safety
-///
-/// See [`store_as_is`].
-unsafe fn store_named<F: Serialize>(
+fn store_named<F: Serialize + Checkable>(
     structure: &F,
     path: impl AsRef<Path>,
     type_name: &str,
 ) -> Result<()> {
     let path = path.as_ref();
-    unsafe { structure.store(path) }.with_context(|| format!("cannot store {}", path.display()))?;
+    structure
+        .store_checked(path)
+        .with_context(|| format!("cannot store {}", path.display()))?;
     log::info!("Stored structure of type {type_name} in {}", path.display());
     Ok(())
 }

@@ -88,6 +88,7 @@ use value_traits::slices::SliceByValue;
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(bound(
         deser = "for<'a> <B as epserde::deser::DeserInner>::DeserType<'a>: Backend<Word = B::Word>"
     ))

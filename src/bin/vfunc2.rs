@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use mem_dbg::{FlatType, MemSize};
@@ -101,9 +102,9 @@ where
     SigVal<S, usize>: RadixKey,
     SigVal<E::LocalSig, usize>: BitXor + BitXorAssign,
     VFunc2<str, BitFieldVec<Box<[usize]>>, S, E>:
-        Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
     VFunc2<usize, BitFieldVec<Box<[usize]>>, S, E>:
-        Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     check_func_num_keys::<S, E>(args.n, args.sharding.shard_edge.full_sigs_option())?;
     let mut pl = args.log.progress_logger();
@@ -134,7 +135,7 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), Some(n))?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, Some(n), args.decompress)?;
             let func = <VFunc2<str, BitFieldVec<Box<[usize]>>, S, E>>::try_par_new_with_builder(
@@ -143,7 +144,7 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -156,13 +157,13 @@ where
                 builder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let func = <VFunc2<usize, BitFieldVec<Box<[usize]>>, S, E>>::try_par_new_with_builder(
                 &keys, &values, builder, &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }

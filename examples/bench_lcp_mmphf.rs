@@ -64,7 +64,7 @@ struct Args {
 /// Benchmarks a structure of type `$t` on strings sampled from `$filename`.
 macro_rules! bench_str {
     ($t:ty, $args:expr, $filename:expr) => {{
-        let func = unsafe { <$t>::load_full(&$args.func) }?;
+        let func = <$t>::load_full_checked(&$args.func)?;
         let (packed, packed_offsets) = {
             let queries = reservoir_sample($filename, $args.n, 42, $args.decompress)?;
             pack_strings(&queries, $args.n)
@@ -85,7 +85,7 @@ macro_rules! bench_str {
 /// Benchmarks a structure of type `$t` on random sorted u64 keys.
 macro_rules! bench_int {
     ($t:ty, $args:expr) => {{
-        let func = unsafe { <$t>::load_full(&$args.func) }?;
+        let func = <$t>::load_full_checked(&$args.func)?;
         let keys = gen_sorted_keys(func.len(), 0);
         let queries = sample_queries(&keys, $args.n, 42);
         drop(keys);

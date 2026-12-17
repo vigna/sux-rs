@@ -101,6 +101,7 @@ use value_traits::slices::SliceByValue;
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S)),
     epserde(bound(
         deser = "D::Value: for<'a> epserde::deser::DeserInner<DeserType<'a> = D::Value>, for<'a> <D as epserde::deser::DeserInner>::DeserType<'a>: SliceByValue<Value = D::Value>"
@@ -980,11 +981,10 @@ mod tests {
         // Boxed-slice backend
         let filter = <VFilter<usize, Box<[u8]>>>::try_par_new(&keys, no_logs![])?;
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        unsafe { filter.serialize(&mut cursor)? };
+        filter.serialize_checked(&mut cursor)?;
         let len = cursor.len();
         cursor.set_position(0);
-        let eps =
-            unsafe { <VFilter<usize, Box<[u8]>>>::read_mmap(&mut cursor, len, Flags::empty())? };
+        let eps = <VFilter<usize, Box<[u8]>>>::read_mmap_checked(&mut cursor, len, Flags::empty())?;
         for i in 0..2 * n {
             assert_eq!(filter.contains(i), eps.uncase().contains(i));
         }
@@ -993,16 +993,14 @@ mod tests {
         let filter =
             <VFilter<usize, BitFieldVec<Box<[usize]>>>>::try_par_new(&keys, 5, no_logs![])?;
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        unsafe { filter.serialize(&mut cursor)? };
+        filter.serialize_checked(&mut cursor)?;
         let len = cursor.len();
         cursor.set_position(0);
-        let eps = unsafe {
-            <VFilter<usize, BitFieldVec<Box<[usize]>>>>::read_mmap(
-                &mut cursor,
-                len,
-                Flags::empty(),
-            )?
-        };
+        let eps = <VFilter<usize, BitFieldVec<Box<[usize]>>>>::read_mmap_checked(
+            &mut cursor,
+            len,
+            Flags::empty(),
+        )?;
         for i in 0..2 * n {
             assert_eq!(filter.contains(i), eps.uncase().contains(i));
         }

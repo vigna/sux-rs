@@ -38,9 +38,7 @@ struct Args {
 }
 
 fn build<const SORTED: bool>(args: &Args) -> Result<()> {
-    // SAFETY: ε-serde validates its storage envelope; representation validity
-    // is an explicit precondition of this unsafe deserialization API.
-    let rcl = unsafe { <RearCodedListStr<SORTED>>::load_full(&args.rcl)? };
+    let rcl = <RearCodedListStr<SORTED>>::load_full_checked(&args.rcl)?;
     let len = rcl.len();
     let width = usize::try_from(len.bit_len()).expect("mapping bit width must fit into usize");
     // Write parsed values straight into the packed map while streaming the
@@ -90,9 +88,7 @@ fn build<const SORTED: bool>(args: &Args) -> Result<()> {
     }
 
     let mapped = MappedRearCodedListStr::<SORTED>::from_parts(rcl, map.into());
-    // SAFETY: mapped was built through validated safe constructors, so all
-    // ε-serde representation invariants hold.
-    unsafe { mapped.store(&args.dest)? };
+    mapped.store_checked(&args.dest)?;
     Ok(())
 }
 

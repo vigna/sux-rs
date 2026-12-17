@@ -84,14 +84,16 @@ mod tests {
         }
 
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        let schema = unsafe { rcl.serialize_with_schema(&mut cursor)? };
+        let schema = rcl.serialize_with_schema_checked(&mut cursor)?;
         println!("{}", schema.to_csv());
 
         let len = cursor.len();
         cursor.set_position(0);
-        let c = unsafe {
-            <RearCodedListStr<true>>::read_mmap(&mut cursor, len, epserde::deser::Flags::empty())?
-        };
+        let c = <RearCodedListStr<true>>::read_mmap_checked(
+            &mut cursor,
+            len,
+            epserde::deser::Flags::empty(),
+        )?;
         let c = c.uncase();
 
         for (i, word) in words.iter().enumerate() {
@@ -136,14 +138,16 @@ mod tests {
         // Note: unsorted RCL does not support contains/index_of (IndexedDict trait is only for SORTED=true)
 
         let mut cursor = <AlignedCursor<Aligned16>>::new();
-        let schema = unsafe { rcl.serialize_with_schema(&mut cursor)? };
+        let schema = rcl.serialize_with_schema_checked(&mut cursor)?;
         println!("{}", schema.to_csv());
 
         let len = cursor.len();
         cursor.set_position(0);
-        let c = unsafe {
-            <RearCodedListStr<false>>::read_mmap(&mut cursor, len, epserde::deser::Flags::empty())?
-        };
+        let c = <RearCodedListStr<false>>::read_mmap_checked(
+            &mut cursor,
+            len,
+            epserde::deser::Flags::empty(),
+        )?;
         let c = c.uncase();
 
         for (i, word) in shuffled_words.iter().enumerate() {
@@ -247,10 +251,10 @@ fn test_ser_str() -> anyhow::Result<()> {
     serialize_str::<_, _, true>(4, FromSlice::new(v.as_slice()), &mut cursor)?;
 
     cursor.set_position(0);
-    let deser = unsafe {
+    let deser = {
         use epserde::deser::Deserialize;
         use sux::dict::RearCodedListStr;
-        RearCodedListStr::<true>::deserialize_full(&mut cursor)?
+        RearCodedListStr::<true>::deserialize_full_checked(&mut cursor)?
     };
     assert_eq!(deser.len(), 6);
     for (i, s) in deser.iter().enumerate() {
@@ -307,9 +311,9 @@ fn test_ser_slice() -> anyhow::Result<()> {
     serialize_slice_u8::<_, _, true>(4, FromSlice::new(v.as_slice()), &mut cursor)?;
 
     cursor.set_position(0);
-    let deser = unsafe {
+    let deser = {
         use sux::dict::RearCodedListSliceU8;
-        RearCodedListSliceU8::<true>::deserialize_full(&mut cursor)?
+        RearCodedListSliceU8::<true>::deserialize_full_checked(&mut cursor)?
     };
     assert_eq!(deser.len(), 6);
     deser.iter().zip(v.iter()).for_each(|(s, t)| {

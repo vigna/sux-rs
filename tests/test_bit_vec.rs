@@ -463,16 +463,16 @@ fn test_epserde() -> Result<()> {
     }
 
     let mut cursor = <AlignedCursor<Aligned16>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        b.serialize(&mut cursor)?
+        b.serialize_checked(&mut cursor)?
     };
 
     let len = cursor.len();
     cursor.set_position(0);
-    let c = unsafe {
+    let c = {
         use epserde::deser::Deserialize;
-        <BitVec<Vec<usize>>>::read_mem(&mut cursor, len)?
+        <BitVec<Vec<usize>>>::read_mem_checked(&mut cursor, len)?
     };
 
     for i in 0..200 {

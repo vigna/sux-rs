@@ -7,6 +7,7 @@
 #![allow(clippy::collapsible_else_if)]
 use anyhow::Result;
 use clap::Parser;
+use epserde::checked::Checkable;
 use epserde::prelude::*;
 use sux::{
     bits::{BitFieldVec, BitFieldVecU},
@@ -71,10 +72,10 @@ fn main_with_types<S: Sig + Send + Sync, E: ShardEdge<S, 3>>(args: Args) -> Resu
 where
     str: ToSig<S>,
     usize: ToSig<S>,
-    VFunc<usize, BitFieldVec<Box<[usize]>>, S, E>: Deserialize,
-    VFunc<str, BitFieldVec<Box<[usize]>>, S, E>: Deserialize,
-    VFunc<usize, BitFieldVecU<Box<[usize]>>, S, E>: Deserialize,
-    VFunc<str, BitFieldVecU<Box<[usize]>>, S, E>: Deserialize,
+    VFunc<usize, BitFieldVec<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    VFunc<str, BitFieldVec<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    VFunc<usize, BitFieldVecU<Box<[usize]>>, S, E>: Deserialize + Checkable,
+    VFunc<str, BitFieldVecU<Box<[usize]>>, S, E>: Deserialize + Checkable,
 {
     if let Some(ref filename) = args.filename {
         let (packed, packed_offsets) = {
@@ -84,7 +85,7 @@ where
 
         if args.unaligned {
             let func =
-                unsafe { VFunc::<str, BitFieldVecU<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                VFunc::<str, BitFieldVecU<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 for i in 0..args.n {
@@ -97,7 +98,7 @@ where
             });
         } else {
             let func =
-                unsafe { VFunc::<str, BitFieldVec<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                VFunc::<str, BitFieldVec<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 for i in 0..args.n {
@@ -112,7 +113,7 @@ where
     } else {
         if args.unaligned {
             let func =
-                unsafe { VFunc::<usize, BitFieldVecU<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                VFunc::<usize, BitFieldVecU<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 let mut key: usize = 0;
@@ -124,7 +125,7 @@ where
             });
         } else {
             let func =
-                unsafe { VFunc::<usize, BitFieldVec<Box<[usize]>>, S, E>::load_full(&args.func) }?;
+                VFunc::<usize, BitFieldVec<Box<[usize]>>, S, E>::load_full_checked(&args.func)?;
             bench(args.n, args.repeats, || {
                 let mut u = 0usize;
                 let mut key: usize = 0;

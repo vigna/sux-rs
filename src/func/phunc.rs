@@ -235,7 +235,11 @@ pub unsafe trait Mphf {
 /// [`PHastRBuilder`]: crate::func::PHastRBuilder
 /// [used by `PHastR`]: PHastR#construction
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PHunc<F, D> {
     /// The minimal perfect hash function.

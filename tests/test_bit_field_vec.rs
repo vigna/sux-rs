@@ -863,16 +863,17 @@ fn test_epserde() {
                 }
 
                 let mut cursor = <AlignedCursor<Aligned64>>::new();
-                unsafe {
+                {
                     use epserde::ser::Serialize;
-                    bfv.serialize(&mut cursor).expect("Could not serialize");
+                    bfv.serialize_checked(&mut cursor)
+                        .expect("Could not serialize");
                 }
 
                 let len = cursor.len();
                 cursor.set_position(0);
-                let bfv2 = unsafe {
+                let bfv2 = {
                     use epserde::deser::Deserialize;
-                    <BitFieldVec<Vec<$W>>>::read_mem(&mut cursor, len)
+                    <BitFieldVec<Vec<$W>>>::read_mem_checked(&mut cursor, len)
                         .expect("Could not deserialize")
                 };
                 let bfv2 = bfv2.uncase();
@@ -904,16 +905,18 @@ fn test_epserde() {
     let bfv: BitFieldVec<Box<[u32]>> = bfv.into();
 
     let mut cursor = <AlignedCursor<Aligned64>>::new();
-    unsafe {
+    {
         use epserde::ser::Serialize;
-        bfv.serialize(&mut cursor).expect("Could not serialize");
+        bfv.serialize_checked(&mut cursor)
+            .expect("Could not serialize");
     }
 
     let len = cursor.len();
     cursor.set_position(0);
-    let bfv2 = unsafe {
+    let bfv2 = {
         use epserde::deser::Deserialize;
-        <BitFieldVec<Box<[u32]>>>::read_mem(&mut cursor, len).expect("Could not deserialize")
+        <BitFieldVec<Box<[u32]>>>::read_mem_checked(&mut cursor, len)
+            .expect("Could not deserialize")
     };
     let bfv2 = bfv2.uncase();
 

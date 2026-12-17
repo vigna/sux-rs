@@ -7,6 +7,7 @@
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
 use dsi_progress_logger::*;
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use num_primitive::PrimitiveNumberAs;
@@ -138,20 +139,20 @@ macro_rules! impl_build {
                         })?;
                         if args.two_step {
                             let mmphf = <Lcp2>::try_new_with_builder(keys, n, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <Lcp>::try_new_with_builder(keys, n, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     } else {
                         let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
                         let keys = buffer.keys();
                         if args.two_step {
                             let mmphf = <Lcp2>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <Lcp>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     }
                 } else {
@@ -161,17 +162,17 @@ macro_rules! impl_build {
                         let keys = FromSlice::new(&keys);
                         if args.two_step {
                             let mmphf = <Lcp2Int>::try_new_with_builder(keys, n, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <LcpInt>::try_new_with_builder(keys, n, builder, &mut pl)?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     } else if args.two_step {
                         let mmphf = <Lcp2Int>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-                        unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                        store(mmphf, args.func.as_ref(), args.unaligned)
                     } else {
                         let mmphf = <LcpInt>::try_par_new_with_builder(&keys, builder, &mut pl)?;
-                        unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                        store(mmphf, args.func.as_ref(), args.unaligned)
                     }
                 }
             }
@@ -180,10 +181,14 @@ macro_rules! impl_build {
             fn build_signed<W: Word>(args: &Args) -> Result<()>
             where
                 u64: PrimitiveNumberAs<W>,
-                SignedFunc<Lcp, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-                SignedFunc<Lcp2, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-                SignedFunc<LcpInt, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
-                SignedFunc<Lcp2Int, Box<[W]>>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+                SignedFunc<Lcp, Box<[W]>>:
+                    Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+                SignedFunc<Lcp2, Box<[W]>>:
+                    Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+                SignedFunc<LcpInt, Box<[W]>>:
+                    Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
+                SignedFunc<Lcp2Int, Box<[W]>>:
+                    Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
             {
                 let mut pl = args.log.progress_logger();
                 let builder = args.builder.configure(VBuilder::default());
@@ -199,12 +204,12 @@ macro_rules! impl_build {
                             let mmphf = <SignedFunc<Lcp2, Box<[W]>>>::try_new_with_builder(
                                 keys, n, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <SignedFunc<Lcp, Box<[W]>>>::try_new_with_builder(
                                 keys, n, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     } else {
                         let buffer = KeyBuffer::from_path(filename, args.n, args.decompress)?;
@@ -213,12 +218,12 @@ macro_rules! impl_build {
                             let mmphf = <SignedFunc<Lcp2, Box<[W]>>>::try_par_new_with_builder(
                                 &keys, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <SignedFunc<Lcp, Box<[W]>>>::try_par_new_with_builder(
                                 &keys, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     }
                 } else {
@@ -230,23 +235,23 @@ macro_rules! impl_build {
                             let mmphf = <SignedFunc<Lcp2Int, Box<[W]>>>::try_new_with_builder(
                                 keys, n, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         } else {
                             let mmphf = <SignedFunc<LcpInt, Box<[W]>>>::try_new_with_builder(
                                 keys, n, builder, &mut pl,
                             )?;
-                            unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                            store(mmphf, args.func.as_ref(), args.unaligned)
                         }
                     } else if args.two_step {
                         let mmphf = <SignedFunc<Lcp2Int, Box<[W]>>>::try_par_new_with_builder(
                             &keys, builder, &mut pl,
                         )?;
-                        unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                        store(mmphf, args.func.as_ref(), args.unaligned)
                     } else {
                         let mmphf = <SignedFunc<LcpInt, Box<[W]>>>::try_par_new_with_builder(
                             &keys, builder, &mut pl,
                         )?;
-                        unsafe { store(mmphf, args.func.as_ref(), args.unaligned) }
+                        store(mmphf, args.func.as_ref(), args.unaligned)
                     }
                 }
             }

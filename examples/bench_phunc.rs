@@ -56,7 +56,7 @@ type Func<K, D, V> = PHunc<PHastR<K, D>, V>;
 /// Benchmarks a function on strings, given the queries.
 macro_rules! bench_strings {
     ($args:expr, $t:ty, $packed:expr, $packed_offsets:expr) => {{
-        let func = unsafe { <$t>::load_full(&$args.func) }?;
+        let func = <$t>::load_full_checked(&$args.func)?;
         bench($args.n, $args.repeats, || {
             let mut u = 0u64;
             for i in 0..$args.n {
@@ -73,7 +73,7 @@ macro_rules! bench_strings {
 /// Benchmarks a function on 64-bit integers.
 macro_rules! bench_integers {
     ($args:expr, $t:ty) => {{
-        let func = unsafe { <$t>::load_full(&$args.func) }?;
+        let func = <$t>::load_full_checked(&$args.func)?;
         bench($args.n, $args.repeats, || {
             let mut u = 0u64;
             let mut key: usize = 0;

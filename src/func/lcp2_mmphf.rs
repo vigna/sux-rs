@@ -120,6 +120,7 @@ use xxhash_rust::xxh3;
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S0, S1))
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1241,6 +1242,7 @@ mod build {
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan),
     epserde(phantom(K, S0, S1))
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

@@ -204,6 +204,7 @@ impl<S: Sig + PartialEq, V: BinSafe> PartialEq for SigVal<S, V> {
 #[cfg_attr(
     feature = "epserde",
     derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan),
     repr(C),
     epserde(zero_copy)
 )]

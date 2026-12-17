@@ -6,6 +6,7 @@
 
 use anyhow::{Result, bail, ensure};
 use clap::{ArgGroup, Parser};
+use epserde::checked::Checkable;
 use epserde::ser::Serialize;
 use lender::FallibleLender;
 use mem_dbg::{FlatType, MemSize};
@@ -126,9 +127,10 @@ where
     str: ToSig<S>,
     usize: ToSig<S>,
     SigVal<S, usize>: RadixKey,
-    CompVFunc<str, BitVec<Box<[usize]>>, S, E>: Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+    CompVFunc<str, BitVec<Box<[usize]>>, S, E>:
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
     CompVFunc<usize, BitVec<Box<[usize]>>, S, E>:
-        Serialize + TryIntoUnaligned<Unaligned: Serialize>,
+        Serialize + Checkable + TryIntoUnaligned<Unaligned: Serialize + Checkable>,
 {
     check_func_num_keys::<S, E>(args.n, "--shard-edge fuse3-full-sigs")?;
     let vbuilder: VBuilder<BitVec<Box<[usize]>>, S, E> =
@@ -159,7 +161,7 @@ where
                 &mut pl,
             )?;
             check_num_keys(func.len(), Some(n))?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let buffer = KeyBuffer::from_path(filename, Some(n), args.decompress)?;
             let func = <CompVFunc<str, BitVec<Box<[usize]>>, S, E>>::try_par_new_with_builder(
@@ -169,7 +171,7 @@ where
                 vbuilder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     } else {
         let n = args.n.unwrap();
@@ -183,13 +185,13 @@ where
                 vbuilder,
                 &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         } else {
             let keys: Vec<usize> = (0..n).collect();
             let func = <CompVFunc<usize, BitVec<Box<[usize]>>, S, E>>::try_par_new_with_builder(
                 &keys, &values, huffman, vbuilder, &mut pl,
             )?;
-            unsafe { store(func, args.func.as_ref(), args.unaligned) }
+            store(func, args.func.as_ref(), args.unaligned)
         }
     }
 }

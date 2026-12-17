@@ -77,7 +77,11 @@ use crate::traits::iter::{IntoIteratorFrom, UncheckedIterator};
 /// [`map_prefix_sums`]: PrefixSumIntList::map_prefix_sums
 /// [`EfSeq<usize>`]: EfSeq
 #[derive(Debug, Clone, MemSize, MemDbg)]
-#[cfg_attr(feature = "epserde", derive(epserde::Epserde))]
+#[cfg_attr(
+    feature = "epserde",
+    derive(epserde::Epserde),
+    epserde(checkable, no_bit_scan, no_utf8_scan)
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PrefixSumIntList<D = EfSeq<usize>> {
     /// Number of stored values.
