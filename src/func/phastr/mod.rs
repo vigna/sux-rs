@@ -123,7 +123,7 @@ const fn level_sig(h: u64, second: u64, salt: u64) -> u64 {
 }
 
 /// Returns, in its lowest 16 bits, the field of `lo` of layout *r* = *s* mod
-/// 4 with four layouts (the default), that is, bits [16*r* . . 16*r* + 16)
+/// 4 with four layouts (the default), that is, bits [16*r* . . 16*r* + 16)
 /// of `lo`; the higher bits of the result are arbitrary.
 ///
 /// The result agrees in its lowest 16 bits with that of shifting `lo` right

@@ -74,19 +74,19 @@ too.
 
 ## Choosing a structure
 
-| You need… | Use |
-|---|---|
-| a bit vector, or a vector of fixed-width integers | [`BitVec`], [`BitFieldVec`] |
-| rank and select on a bit vector | [`SelectAdapt`] over [`Rank9`] (see the [guide][rank and selection]) |
-| a monotone sequence with access, successor, and predecessor | [`EliasFano`] |
-| a static list of strings, with search | [`RearCodedList`] |
-| a static list of integers | [`CompIntList`], [`PrefixSumIntList`] |
-| an array with holes | [`PartialArray`] |
-| a value for each key of a static set | [`VFunc`]; [`VFunc2`] or [`CompVFunc`] if the values are skewed; [`PHunc`] if the values are large or must be modified |
-| a bijection between a static set of keys and [0 . . *n*) | [`PHastR`] |
-| the lexicographical rank of the keys of a static set | [`LcpMmphf`] |
-| approximate membership in a static set | [`VFilter`], or a [`SignedFunc`] |
-| balanced parentheses | [`JacobsonBalParen`] |
+| You need…                                                   | Use                                                                                                                    |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| a bit vector, or a vector of fixed-width integers           | [`BitVec`], [`BitFieldVec`]                                                                                            |
+| rank and select on a bit vector                             | [`SelectAdapt`] over [`Rank9`] (see the [guide][rank and selection])                                                   |
+| a monotone sequence with access, successor, and predecessor | [`EliasFano`]                                                                                                          |
+| a static list of strings, with search                       | [`RearCodedList`]                                                                                                      |
+| a static list of integers                                   | [`CompIntList`], [`PrefixSumIntList`]                                                                                  |
+| an array with holes                                         | [`PartialArray`]                                                                                                       |
+| a value for each key of a static set                        | [`VFunc`]; [`VFunc2`] or [`CompVFunc`] if the values are skewed; [`PHunc`] if the values are large or must be modified |
+| a bijection between a static set of keys and [0 . . _n_)    | [`PHastR`]                                                                                                             |
+| the lexicographical rank of the keys of a static set        | [`LcpMmphf`]                                                                                                           |
+| approximate membership in a static set                      | [`VFilter`], or a [`SignedFunc`]                                                                                       |
+| balanced parentheses                                        | [`JacobsonBalParen`]                                                                                                   |
 
 The [`prelude`] imports all structures and the most common traits. For
 example, here is a bit vector with ranking and selection:
@@ -98,7 +98,7 @@ use sux::prelude::*;
 let bits = bit_vec![u64: 0, 1, 0, 1, 1, 0, 1, 0];
 let rank_sel = SelectAdapt::new(Rank9::new(bits));
 
-assert_eq!(rank_sel.rank(4), 2); // ones in positions [0 . . 4)
+assert_eq!(rank_sel.rank(4), 2); // ones in positions [0 . . 4)
 assert_eq!(rank_sel.select(2), Some(4)); // position of the third one
 ```
 
@@ -127,7 +127,7 @@ fn main() -> anyhow::Result<()> {
     let keys = ["apple", "banana", "cherry", "date"];
     let mphf = <PHastR<str>>::try_par_new(&keys, no_logs![])?;
 
-    // The keys are mapped bijectively to [0 . . 4)
+    // The keys are mapped bijectively to [0 . . 4)
     let mut seen = [false; 4];
     for key in keys {
         seen[mphf.get(key)] = true;
@@ -343,7 +343,7 @@ cargo bench --bench rank_sel -- SelectSmall SelectAdapt0 -d 0.5 -l 100000,100000
 ```
 
 will test all variants of [`SelectSmall`] against a [`SelectAdapt`] with at most
-one (2⁰) `usize` per subinventory (in `SelectAdaptN`, *N* is the base-2
+one (2⁰) `usize` per subinventory (in `SelectAdaptN`, _N_ is the base-2
 logarithm of the maximum number of words per subinventory; the default
 constructor of [`SelectAdapt`] corresponds to `SelectAdapt3`). The plot will highlight the differences in performance:
 

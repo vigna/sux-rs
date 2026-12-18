@@ -25,7 +25,7 @@ use sux::utils::FromCloneableIntoIterator;
 struct Args {
     /// The number of keys: if a file of keys is specified, its first N keys
     /// are used, and it is an error if it contains fewer keys; otherwise, the
-    /// 64-bit keys [0 . . N) are used.​
+    /// 64-bit keys [0 . . N) are used.​
     #[arg(short, long)]
     n: Option<usize>,
     /// A file containing UTF-8 keys, one per line.​

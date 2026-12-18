@@ -18,8 +18,8 @@ use sux::{
 type MySignedPHastR = SignedFunc<PHastR<usize>, Box<[usize]>>;
 type MyBitSignedPHastR = SignedFunc<PHastR<usize>, BitFieldVec<Box<[usize]>>>;
 
-/// Checks that the keys [0 . . n) are mapped bijectively onto [0 . . n),
-/// and that the keys [n . . 2n) are rejected.
+/// Checks that the keys [0 . . n) are mapped bijectively onto [0 . . n),
+/// and that the keys [n . . 2n) are rejected.
 fn check(n: usize, get: impl Fn(usize) -> Option<usize>) {
     let mut seen = vec![false; n];
     for i in 0..n {

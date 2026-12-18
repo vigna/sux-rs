@@ -21,7 +21,7 @@
 //! | You need to… | Use |
 //! |---|---|
 //! | associate a value with each key | [`VFunc`]; [`VFunc2`] or [`CompVFunc`] if the distribution of the values is skewed; [`PHunc`] if the values are large, if they are not integers, or if you need more than one value per key |
-//! | map the keys bijectively to [0 . . *n*), in any order | [`PHastR`] |
+//! | map the keys bijectively to [0 . . *n*), in any order | [`PHastR`] |
 //! | map the keys to their rank in lexicographical order | [`LcpMmphf`]/[`LcpMmphfInt`], or [`Lcp2Mmphf`]/[`Lcp2MmphfInt`] to use less space |
 //! | reject keys outside the original set | a [`SignedFunc`] wrapping one of the above |
 //! | test approximate membership only | a [`VFilter`] |

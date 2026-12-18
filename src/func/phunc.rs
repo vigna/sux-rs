@@ -21,7 +21,7 @@ use crate::traits::{TryIntoUnaligned, Unaligned, UnalignedConversionError};
 use crate::utils::{Sig, ToSig};
 
 /// A minimal perfect hash function, which maps bijectively a set of *n* keys
-/// to the integers in [0 . . *n*).
+/// to the integers in [0 . . *n*).
 ///
 /// This trait is the interface through which a [`PHunc`] finds the position
 /// of the value of a key. It is implemented by [`PHastR`], and by the
@@ -29,7 +29,7 @@ use crate::utils::{Sig, ToSig};
 /// [`Lcp2MmphfInt`], and [`Lcp2Mmphf`], which map each key to its rank.
 ///
 /// The constant [`CLAMPED`] tells whether the output of the keys outside
-/// the original set is still in [0 . . *n*): if it is not, a [`PHunc`]
+/// the original set is still in [0 . . *n*): if it is not, a [`PHunc`]
 /// clamps the output before accessing its values.
 ///
 /// The trait is implemented for references and boxes, so several
@@ -83,7 +83,7 @@ pub unsafe trait Mphf {
 /// perfect hash function.
 ///
 /// A [`PHunc`] is made of a [minimal perfect hash function] `F`, which maps
-/// the *n* keys to distinct positions in [0 . . *n*), and of an array `D` of
+/// the *n* keys to distinct positions in [0 . . *n*), and of an array `D` of
 /// *n* values: the value of a key is stored at the position of the key.
 /// Like for all static functions, querying a key outside of the original set
 /// will lead to an arbitrary result (one of the values).
@@ -140,7 +140,7 @@ pub unsafe trait Mphf {
 ///   the values is skewed.
 ///
 /// - A [`PHastR`] alone is sufficient if the values are any bijection
-///   between the keys and [0 . . *n*), and an [`LcpMmphf`] if they are the
+///   between the keys and [0 . . *n*), and an [`LcpMmphf`] if they are the
 ///   ranks of the keys.
 ///
 /// - Contrarily to a [`VFunc`] mapping each key to its index, a [`PHunc`]
@@ -315,12 +315,12 @@ impl<F: Mphf, D: SliceByValue> PHunc<F, D> {
     /// output of the minimal perfect hash function.
     ///
     /// Different keys of the original set have different positions in
-    /// [0 . . *n*), where *n* is the number of keys, so the position can be
+    /// [0 . . *n*), where *n* is the number of keys, so the position can be
     /// used to access other arrays of data associated with the keys; with a
     /// monotone minimal perfect hash function, it is the rank of the key.
     ///
     /// If the key was not in the original set, the result is arbitrary, but
-    /// it is still in [0 . . *n*) (zero, if the function is empty), even if
+    /// it is still in [0 . . *n*) (zero, if the function is empty), even if
     /// the minimal perfect hash function does not [clamp its output].
     ///
     /// [clamp its output]: Mphf::CLAMPED
