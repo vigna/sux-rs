@@ -40,6 +40,15 @@ fn check(n: usize, builder: impl Fn() -> PHastRBuilder) -> Result<()> {
             for (key, &value) in keys.iter().zip(&values) {
                 assert_eq!(func.get(key), value, "key {key} of {n}");
             }
+            // Batches, also for keys outside the original set
+            let keys: Vec<u64> = (0..2 * n as u64).collect();
+            let mut values = vec![0; keys.len()];
+            func.get_batch(&keys, &mut values);
+            let mut indices = vec![0; keys.len()];
+            func.index_batch(&keys, &mut indices);
+            for ((key, value), index) in keys.iter().zip(values).zip(indices) {
+                assert_eq!((index, value), func.get_with_index(key), "key {key} of {n}");
+            }
         }};
     }
 
@@ -556,6 +565,29 @@ fn test_serde() -> Result<()> {
     let des: PHunc<PHastR<u64>, BitFieldVec<Box<[u64]>>> = serde_json::from_str(&json)?;
     for (key, &value) in keys.iter().zip(&values) {
         assert_eq!(des.get(key), value);
+    }
+    Ok(())
+}
+
+/// Functions that do not clamp their output use the default implementation
+/// of batches, and positions must be clamped for keys outside the set.
+#[test]
+fn test_batch_mmphf() -> Result<()> {
+    let n = 1000;
+    let keys: Vec<u64> = (0..n).map(|i| i * 3).collect();
+    let mphf = <LcpMmphfInt<u64>>::try_new(FromSlice::new(&keys), n as usize, no_logs![])?;
+    let values: Box<[u64]> = keys.iter().map(|&k| value(k)).collect();
+    let func = PHunc::from_parts(&mphf, values);
+    let all: Vec<u64> = (0..100_000).collect();
+    let mut values = vec![0; all.len()];
+    func.get_batch(&all, &mut values);
+    let mut indices = vec![0; all.len()];
+    func.index_batch(&all, &mut indices);
+    let mut outputs = vec![0; all.len()];
+    mphf.index_batch(&all, &mut outputs);
+    for (i, key) in all.iter().enumerate() {
+        assert_eq!((indices[i], values[i]), func.get_with_index(key));
+        assert_eq!(outputs[i], mphf.index(key));
     }
     Ok(())
 }

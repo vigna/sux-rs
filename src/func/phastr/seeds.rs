@@ -30,7 +30,13 @@ pub trait SeedStore {
     /// `i` must be smaller than the number of seeds.
     unsafe fn get_seed(&self, i: usize) -> usize;
 
-    /// Prefetches the seed of index `i` (by default, does nothing).
+    /// Prefetches all the memory read by [`get_seed`] for the seed of index
+    /// `i` (by default, does nothing).
+    ///
+    /// Prefetching out of bounds is never unsafe, and neither is this
+    /// method.
+    ///
+    /// [`get_seed`]: Self::get_seed
     #[inline(always)]
     fn prefetch_seed(&self, _i: usize) {}
 }
@@ -117,7 +123,11 @@ impl<B: Backend<Word = usize> + AsRef<[usize]>> SeedStore for BitFieldVec<B> {
 
     #[inline(always)]
     fn prefetch_seed(&self, i: usize) {
-        prefetch_index(self.as_slice(), i * self.bit_width() / usize::BITS as usize);
+        // A seed can span two words, which can be in different cache lines
+        let start = i * self.bit_width();
+        let end = start + self.bit_width().saturating_sub(1);
+        prefetch_index(self.as_slice(), start / usize::BITS as usize);
+        prefetch_index(self.as_slice(), end / usize::BITS as usize);
     }
 }
 
@@ -130,7 +140,15 @@ impl<B: Backend<Word = usize> + AsRef<[usize]>> SeedStore for BitFieldVecU<B> {
 
     #[inline(always)]
     fn prefetch_seed(&self, i: usize) {
-        prefetch_index(self.as_ref(), i * self.bit_width() / usize::BITS as usize);
+        // Reads are of a whole word starting at any byte, so they can cross
+        // a cache line even if the seed does not
+        let start = i * self.bit_width() / 8;
+        let data: &[usize] = self.as_ref();
+        // SAFETY: any initialized memory can be read as a slice of bytes
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), size_of_val(data)) };
+        prefetch_index(bytes, start);
+        prefetch_index(bytes, start + size_of::<usize>() - 1);
     }
 }
 

@@ -276,7 +276,8 @@ The crate has the following features:
 - `fuzz`: enables fuzzing support using the `arbitrary` crate;
 - `mwhc`: compiles the MWHC shard/edge logic (mainly for benchmarking);
 - `slow_tests`: enables slow tests (use with `--release`);
-- `aarch64_prefetch`: enables prefetch support on aarch64 (requires nightly);
+- `aarch64_prefetch`: deprecated, it has no effect (prefetching is always
+  enabled on aarch64);
 - `iter_advance_by`: enables support for the `advance_by` method on iterators
   (requires nightly).
 

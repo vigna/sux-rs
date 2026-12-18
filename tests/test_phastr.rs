@@ -10,10 +10,11 @@ use anyhow::Result;
 use dsi_progress_logger::{ProgressLogger, no_logs};
 use mem_dbg::{FlatType, MemSize};
 use sux::bits::BitFieldVec;
-use sux::func::phastr::SeedStoreBuild;
+use sux::func::phastr::{LevelParams, SeedStore, SeedStoreBuild};
 use sux::func::{PHastR, PHastRBuilder};
 use sux::traits::TryIntoUnaligned;
 use sux::utils::{FromSlice, LineLender, ToSig};
+use value_traits::slices::SliceByValue;
 
 /// Builds a function on the first `n` integers from a slice, and checks that
 /// it is a minimal perfect hash function.
@@ -424,18 +425,71 @@ fn test_unaligned() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_batch() -> Result<()> {
-    let keys: Vec<u64> = (0..100_000).collect();
-    let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![])?;
-    for chunk in keys.chunks_exact(8) {
-        let batch: [&u64; 8] = std::array::from_fn(|i| &chunk[i]);
-        let values = phf.get_batch(batch);
-        for (key, value) in chunk.iter().zip(values) {
-            assert_eq!(value, phf.get(key));
+/// Checks that batches of several lengths give the same values as single
+/// queries, for keys in the set (the first half) and outside of it.
+fn check_batch<D: SeedStore, R: SliceByValue<Value = usize>>(
+    phf: &PHastR<u64, D, Box<[LevelParams]>, R>,
+    keys: &[u64],
+) {
+    let expected: Vec<usize> = keys.iter().map(|k| phf.get(k)).collect();
+    for len in [1, 2, 63, 64, 65, 127, 128, 129, 1000, keys.len().max(1)] {
+        for (keys, expected) in keys.chunks(len).zip(expected.chunks(len)).take(2000) {
+            let mut values = vec![usize::MAX; keys.len()];
+            phf.get_batch(keys, &mut values);
+            assert_eq!(values, expected);
         }
     }
+    // Chunks of one key, and more chunks than keys
+    let mut values = vec![usize::MAX; keys.len()];
+    phf.get_batch_with::<1>(keys, &mut values);
+    assert_eq!(values, expected);
+    phf.get_batch(&keys[..0], &mut []);
+}
+
+#[test]
+fn test_batch() -> Result<()> {
+    // With very large buckets most keys are bumped, many of them more than
+    // once, so all chunks handle bumped keys
+    for (n, bucket_size) in [
+        (0, 4.25),
+        (1, 4.25),
+        (100, 4.25),
+        (100_000, 4.25),
+        (100_000, 8.0),
+    ] {
+        let keys: Vec<u64> = (0..2 * n as u64).collect();
+        let builder = || PHastRBuilder::default().bucket_size(bucket_size);
+        let phf = <PHastR<u64>>::try_par_new_with_builder(&keys[..n], builder(), no_logs![])?;
+        check_batch(&phf, &keys);
+        let phf = <PHastR<u64, BitFieldVec<Box<[usize]>>>>::try_par_new_with_builder(
+            &keys[..n],
+            builder().seed_bits(10).log2_slice_len(11),
+            no_logs![],
+        )?;
+        check_batch(&phf, &keys);
+        check_batch(&phf.try_into_unaligned()?, &keys);
+    }
     Ok(())
+}
+
+#[test]
+fn test_batch_str() -> Result<()> {
+    let keys: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    let phf = <PHastR<str>>::try_par_new(&keys, no_logs![])?;
+    let mut values = vec![0; keys.len()];
+    phf.get_batch(&keys, &mut values);
+    for (key, &value) in keys.iter().zip(&values) {
+        assert_eq!(value, phf.get(key.as_str()));
+    }
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "must be the same")]
+fn test_batch_different_lengths() {
+    let keys = [0_u64, 1, 2];
+    let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![]).unwrap();
+    phf.get_batch(&keys, &mut [0; 2]);
 }
 
 #[test]

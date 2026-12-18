@@ -362,9 +362,8 @@ pub fn lcp_len(xs: &[u8], ys: &[u8]) -> usize {
 /// Prefetches the cache line containing (the first byte of) `data[index]` into
 /// all levels of the cache.
 ///
-/// On x86-64 this uses SSE prefetching; on aarch64 it requires the
-/// `aarch64_prefetch` feature (and nightly). On other targets, or on
-/// aarch64 without the feature, this function is a no-op.
+/// On x86 and x86-64 this uses SSE prefetching, and on aarch64 a `PRFM`
+/// instruction. On other targets this function is a no-op.
 #[inline(always)]
 pub fn prefetch_index<T>(data: impl AsRef<[T]>, index: usize) {
     let ptr = data.as_ref().as_ptr().wrapping_add(index) as *const i8;
@@ -376,17 +375,21 @@ pub fn prefetch_index<T>(data: impl AsRef<[T]>, index: usize) {
     unsafe {
         std::arch::x86::_mm_prefetch(ptr, std::arch::x86::_MM_HINT_T0);
     }
-    #[cfg(all(target_arch = "aarch64", feature = "aarch64_prefetch"))]
+    // The intrinsic is unstable, so we use inline assembly, which Miri does
+    // not support
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: prefetching has no architectural effect, and it never faults
     unsafe {
-        std::arch::aarch64::_prefetch::<
-            { std::arch::aarch64::_PREFETCH_READ },
-            { std::arch::aarch64::_PREFETCH_LOCALITY3 },
-        >(ptr);
+        std::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse"),
         all(target_arch = "x86", target_feature = "sse"),
-        all(target_arch = "aarch64", feature = "aarch64_prefetch")
+        all(target_arch = "aarch64", not(miri))
     )))]
     {
         let _ = ptr; // Silence unused variable warning.

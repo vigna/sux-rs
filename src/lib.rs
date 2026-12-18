@@ -6,10 +6,6 @@
  */
 
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]
-#![cfg_attr(
-    all(feature = "aarch64_prefetch", target_arch = "aarch64"),
-    feature(stdarch_aarch64_prefetch)
-)]
 #![cfg_attr(feature = "iter_advance_by", feature(iter_advance_by))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, doc(auto_cfg))]

@@ -1,5 +1,24 @@
 # Change Log
 
+## [Unreleased]
+
+### New
+
+- `PHastR::get_batch` computes the values of a slice of keys. On functions
+  that do not fit in the cache it is much faster than calling `PHastR::get` in
+  a loop, as it prefetches memory.
+
+- `Mphf::index_batch`, `PHunc::get_batch`, and `PHunc::index_batch` provide
+  batched queries for functions based on a minimal perfect hash function; the
+  default implementation of `Mphf::index_batch` calls `Mphf::index` on each
+  key, and that of `PHastR` uses `PHastR::get_batch`.
+
+### Changed
+
+- Prefetching is always enabled on aarch64, and it does not require nightly
+  anymore. The feature `aarch64_prefetch` is deprecated, and it has no
+  effect.
+
 ## [0.15.7] - 2026-12-17
 
 ### New
