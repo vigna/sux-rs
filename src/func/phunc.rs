@@ -20,10 +20,6 @@ use crate::func::{Lcp2Mmphf, Lcp2MmphfInt, LcpMmphf, LcpMmphfInt, PHastR};
 use crate::traits::{TryIntoUnaligned, Unaligned, UnalignedConversionError};
 use crate::utils::{Sig, ToSig};
 
-/// The number of keys whose positions are computed by [`PHunc::get_batch`]
-/// before accessing their values.
-const BATCH_BLOCK: usize = 1024;
-
 /// A minimal perfect hash function, which maps bijectively a set of *n* keys
 /// to the integers in [0 . . *n*).
 ///
@@ -44,13 +40,13 @@ const BATCH_BLOCK: usize = 1024;
 /// If [`CLAMPED`] is true, the value returned by [`index`] must be smaller
 /// than [`len`] for every key, including the keys outside the original set;
 /// if the function is empty, it must be zero. The same must be true of the
-/// values stored by [`index_batch`]. A [`PHunc`] relies on this
+/// values returned by [`index_stream`]. A [`PHunc`] relies on this
 /// property to access its values without bounds checks. Implementations
 /// for which [`CLAMPED`] is false have no obligation.
 ///
 /// [`CLAMPED`]: Mphf::CLAMPED
 /// [`index`]: Mphf::index
-/// [`index_batch`]: Mphf::index_batch
+/// [`index_stream`]: Mphf::index_stream
 /// [`len`]: Mphf::len
 pub unsafe trait Mphf {
     /// The type of the keys.
@@ -84,29 +80,23 @@ pub unsafe trait Mphf {
     /// [`CLAMPED`]: Mphf::CLAMPED
     fn index(&self, key: &Self::Key) -> usize;
 
-    /// Stores in `outputs` the outputs of the given keys.
+    /// Returns an iterator on the outputs of the keys returned by the given
+    /// iterator, in the same order.
     ///
-    /// After the call, `outputs[i]` is equal to `self.index(&keys[i])` for
-    /// each `i`, and implementations must satisfy this property also for the
-    /// keys outside the original set. The default implementation calls
-    /// [`index`] on each key, but implementations can be faster: for example,
-    /// that of [`PHastR`] prefetches memory (see [`PHastR::get_batch`]).
+    /// The outputs must be those returned by [`index`], also for the keys
+    /// outside the original set. The default implementation calls [`index`] on
+    /// each key, but implementations can be faster: for example, that of
+    /// [`PHastR`] prefetches memory (see [`PHastR::get_stream`]).
     ///
-    /// # Panics
-    ///
-    /// Panics if `keys` and `outputs` have different lengths.
+    /// Implementations can read keys in advance.
     ///
     /// [`index`]: Mphf::index
-    #[inline]
-    fn index_batch<B: Borrow<Self::Key>>(&self, keys: &[B], outputs: &mut [usize]) {
-        assert_eq!(
-            keys.len(),
-            outputs.len(),
-            "the number of keys and the number of outputs must be the same"
-        );
-        for (key, output) in keys.iter().zip(outputs) {
-            *output = self.index(key.borrow());
-        }
+    #[inline(always)]
+    fn index_stream<I: IntoIterator<Item: Borrow<Self::Key>>>(
+        &self,
+        keys: I,
+    ) -> impl Iterator<Item = usize> {
+        keys.into_iter().map(|key| self.index(key.borrow()))
     }
 }
 
@@ -381,55 +371,44 @@ impl<F: Mphf, D: SliceByValue> PHunc<F, D> {
         (index, unsafe { self.values.get_value_unchecked(index) })
     }
 
-    /// Stores in `values` the values associated with the given keys.
+    /// Returns an iterator on the values associated with the keys returned by
+    /// the given iterator, in the same order.
     ///
-    /// After the call, `values[i]` is equal to `self.get(&keys[i])` for each
-    /// `i`, also for keys that were not in the original set. With a large
-    /// [`PHastR`], however, this method is much faster than calling [`get`]
-    /// in a loop (see [`PHastR::get_batch`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `keys` and `values` have different lengths.
+    /// The values are those returned by [`get`], also for keys that were not in
+    /// the original set. With a large [`PHastR`], however, this method is much
+    /// faster than calling [`get`] on each key (see [`PHastR::get_stream`],
+    /// also for the number of keys that are read in advance).
     ///
     /// [`get`]: Self::get
-    pub fn get_batch(&self, keys: &[impl Borrow<F::Key>], values: &mut [D::Value]) {
-        assert_eq!(
-            keys.len(),
-            values.len(),
-            "the number of keys and the number of values must be the same"
-        );
-        let mut indices = [0; BATCH_BLOCK];
-        for (keys, values) in keys.chunks(BATCH_BLOCK).zip(values.chunks_mut(BATCH_BLOCK)) {
-            let indices = &mut indices[..keys.len()];
-            self.index_batch(keys, indices);
-            for (value, &index) in values.iter_mut().zip(&*indices) {
-                // SAFETY: see index
-                *value = unsafe { self.values.get_value_unchecked(index) };
-            }
-        }
+    #[inline]
+    pub fn get_stream(
+        &self,
+        keys: impl IntoIterator<Item: Borrow<F::Key>>,
+    ) -> impl Iterator<Item = D::Value> {
+        self.index_stream(keys)
+            // SAFETY: see index
+            .map(|index| unsafe { self.values.get_value_unchecked(index) })
     }
 
-    /// Stores in `indices` the positions of the values of the given keys.
-    ///
-    /// After the call, `indices[i]` is equal to `self.index(&keys[i])` for
-    /// each `i` (see [`index`] and [`get_batch`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `keys` and `indices` have different lengths.
+    /// Returns an iterator on the positions of the values of the keys returned
+    /// by the given iterator, in the same order (see [`index`] and
+    /// [`get_stream`]).
     ///
     /// [`index`]: Self::index
-    /// [`get_batch`]: Self::get_batch
-    pub fn index_batch(&self, keys: &[impl Borrow<F::Key>], indices: &mut [usize]) {
-        self.mphf.index_batch(keys, indices);
+    /// [`get_stream`]: Self::get_stream
+    #[inline]
+    pub fn index_stream(
+        &self,
+        keys: impl IntoIterator<Item: Borrow<F::Key>>,
+    ) -> impl Iterator<Item = usize> {
         // See index
-        if !F::CLAMPED {
-            let last = self.values.len() - 1;
-            for index in indices {
-                *index = (*index).min(last);
+        self.mphf.index_stream(keys).map(|index| {
+            if F::CLAMPED {
+                index
+            } else {
+                index.min(self.values.len() - 1)
             }
-        }
+        })
     }
 
     /// Returns the number of keys.
@@ -615,8 +594,11 @@ macro_rules! forward_mphf {
             }
 
             #[inline(always)]
-            fn index_batch<B: Borrow<Self::Key>>(&self, keys: &[B], outputs: &mut [usize]) {
-                (**self).index_batch(keys, outputs)
+            fn index_stream<I: IntoIterator<Item: Borrow<Self::Key>>>(
+                &self,
+                keys: I,
+            ) -> impl Iterator<Item = usize> {
+                (**self).index_stream(keys)
             }
         }
     )+};
@@ -647,8 +629,11 @@ unsafe impl<
     }
 
     #[inline(always)]
-    fn index_batch<B: Borrow<K>>(&self, keys: &[B], outputs: &mut [usize]) {
-        self.get_batch(keys, outputs)
+    fn index_stream<I: IntoIterator<Item: Borrow<K>>>(
+        &self,
+        keys: I,
+    ) -> impl Iterator<Item = usize> {
+        self.get_stream(keys)
     }
 }
 

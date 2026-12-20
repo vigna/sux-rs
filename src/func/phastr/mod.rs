@@ -57,6 +57,9 @@ use crate::utils::ToSig;
 mod builder;
 pub use builder::PHastRBuilder;
 
+mod get_stream;
+pub use get_stream::GetStream;
+
 mod seeds;
 pub use seeds::*;
 
@@ -71,9 +74,6 @@ const DEFAULT_LAYOUT_SHIFT: u32 = 4;
 /// The scale of large levels with the default parameters (8-bit seeds and
 /// slices of length 1024).
 const DEFAULT_SCALE: u32 = 2;
-
-/// The number of keys that [`PHastR::get_batch`] processes at a time.
-const BATCH_CHUNK: usize = 64;
 
 /// The value combined with the seed of the function to obtain the seed of
 /// the second hash of a key (see [`level_sig`]).
@@ -673,17 +673,26 @@ impl<
         self.get_slow(h, second)
     }
 
-    /// Stores in `values` the values associated with the given keys.
+    /// Returns an iterator on the values associated with the keys returned by
+    /// the given iterator, in the same order.
     ///
-    /// After the call, `values[i]` is equal to `self.get(&keys[i])` for each
-    /// `i`, also for keys that were not in the original set. If the function
-    /// does not fit in the cache, however, this method is much faster than
-    /// calling [`get`] in a loop, as it prefetches memory. The gain grows with
-    /// the number of keys: if possible, pass at least a few hundred keys.
+    /// The values are those returned by [`get`], also for keys that were not in
+    /// the original set. If the function does not fit in the cache, however,
+    /// this method is much faster than calling [`get`] on each key, as it
+    /// prefetches memory.
     ///
-    /// # Panics
+    /// Values are computed in blocks, so the iterator on the keys is advanced
+    /// more than the returned iterator, but by at most 1152 keys; it is not
+    /// advanced at all until the first value is requested. Setting up a stream
+    /// costs more than a few queries, so if you have just a few keys you should
+    /// call [`get`].
     ///
-    /// Panics if `keys` and `values` have different lengths.
+    /// As in the case of [`get`], keys must implement [`Borrow<K>`]: for
+    /// example, if `K` is [`str`] and `keys` is a vector of strings, you can
+    /// pass `keys` or `keys.iter().map(String::as_str)`, but not `&keys`.
+    ///
+    /// Methods that consume the whole iterator, such as [`for_each`] and
+    /// [`fold`], are slightly faster than a `for` loop.
     ///
     /// # Examples
     ///
@@ -695,9 +704,7 @@ impl<
     /// let keys: Vec<u64> = (0..100_000).collect();
     /// let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![])?;
     ///
-    /// let mut values = vec![0; 1000];
-    /// phf.get_batch(&keys[..1000], &mut values);
-    /// for (key, &value) in keys.iter().zip(&values) {
+    /// for (key, value) in keys.iter().zip(phf.get_stream(&keys)) {
     ///     assert_eq!(value, phf.get(key));
     /// }
     /// # Ok(())
@@ -710,125 +717,22 @@ impl<
     ///
     /// Keys are processed in chunks: the signatures of the keys of a chunk
     /// are computed, and their seeds prefetched, before computing the values
-    /// of the previous chunk, so only the first chunk waits for memory. Keys
-    /// bumped from the first level are set aside, without branches depending
-    /// on the seeds, and handled together, prefetching their seeds for the
-    /// second level.
+    /// of the previous chunk, so only the first chunks wait for memory. Keys
+    /// bumped from the first level are set aside, without branches depending on
+    /// the seeds, prefetching their seeds for the second level, and they are
+    /// handled together, so that their cache misses overlap. This is why values
+    /// are computed in blocks of 1024: the smaller the block, the fewer the
+    /// bumped keys that can be handled together.
     ///
     /// [`get`]: Self::get
+    /// [`for_each`]: Iterator::for_each
+    /// [`fold`]: Iterator::fold
     #[inline]
-    pub fn get_batch(&self, keys: &[impl Borrow<K>], values: &mut [usize]) {
-        self.get_batch_with::<BATCH_CHUNK>(keys, values);
-    }
-
-    /// Like [`get_batch`], but processes `C` keys at a time.
-    ///
-    /// It is public just to make it possible to benchmark the size of chunks.
-    ///
-    /// [`get_batch`]: Self::get_batch
-    #[doc(hidden)]
-    #[inline]
-    pub fn get_batch_with<const C: usize>(&self, keys: &[impl Borrow<K>], values: &mut [usize]) {
-        const { assert!(C > 0) };
-        let n = keys.len();
-        assert_eq!(
-            n,
-            values.len(),
-            "the number of keys and the number of values must be the same"
-        );
-
-        // Computes the signatures of the chunk of keys starting at the given
-        // index, and prefetches their seeds
-        let load = |start: usize, sigs: &mut [u64; C]| {
-            let chunk = &keys[start.min(n)..(start + C).min(n)];
-            for (key, sig) in chunk.iter().zip(sigs) {
-                let h = K::to_sig(key.borrow(), self.seed)[0];
-                self.seeds0
-                    .prefetch_seed(mul_hi(h, self.params0.buckets) as usize);
-                *sig = h;
-            }
-        };
-
-        // The signatures of the current chunk and of the next one
-        let (mut curr, mut next) = (&mut [0; C], &mut [0; C]);
-        // The indices and the signatures of the bumped keys still to be
-        // handled: they are less than C at the start of a chunk, which adds
-        // at most C of them
-        let mut bumped = [[(0, 0); C]; 2];
-        let bumped = bumped.as_flattened_mut();
-        let mut num_bumped = 0;
-
-        load(0, curr);
-        for start in (0..n).step_by(C) {
-            load(start + C, next);
-            let chunk = &mut values[start..(start + C).min(n)];
-            for (i, (value, &h)) in chunk.iter_mut().zip(&*curr).enumerate() {
-                let p = h as u128 * self.params0.buckets as u128;
-                // SAFETY: the upper half of the product is smaller than the
-                // number of buckets, which is the number of seeds
-                let s = unsafe { self.seeds0.get_seed((p >> 64) as usize) };
-                // If the key is bumped this is an arbitrary value, which will
-                // be overwritten
-                *value = self.pos0(h, p as u64, s);
-                // SAFETY: num_bumped is less than C at the start of a chunk,
-                // and it has been incremented at most i < C times
-                unsafe { *bumped.get_unchecked_mut(num_bumped) = (start + i, h) };
-                num_bumped += (s == 0) as usize;
-            }
-            if num_bumped >= C {
-                let (full, rest) = bumped[..num_bumped].split_at_mut(C);
-                self.get_batch_slow::<C>(keys, values, full);
-                full[..rest.len()].copy_from_slice(rest);
-                num_bumped -= C;
-            }
-            std::mem::swap(&mut curr, &mut next);
-        }
-        self.get_batch_slow::<C>(keys, values, &bumped[..num_bumped]);
-    }
-
-    /// Handles at most `C` keys bumped from the first level, given their
-    /// indices and their signatures for the first level, storing their
-    /// values.
-    #[inline(never)]
-    fn get_batch_slow<const C: usize>(
+    pub fn get_stream<I: IntoIterator<Item: Borrow<K>>>(
         &self,
-        keys: &[impl Borrow<K>],
-        values: &mut [usize],
-        bumped: &[(usize, u64)],
-    ) {
-        let Some(lv) = self.params.as_ref().first() else {
-            // Only keys outside the original set can reach this point
-            for &(i, _) in bumped {
-                values[i] = 0;
-            }
-            return;
-        };
-        // The second hashes and the signatures for the second level
-        let mut hashes = [(0, 0); C];
-        for (&(i, h), hash) in bumped.iter().zip(&mut hashes) {
-            let second = K::to_sig(keys[i].borrow(), self.seed ^ SECOND_HASH)[0];
-            let h = level_sig(h, second, lv.salt);
-            self.seeds
-                .prefetch_seed(lv.first_seed as usize + mul_hi(h, lv.buckets) as usize);
-            *hash = (second, h);
-        }
-        for (&(i, h0), &(second, h)) in bumped.iter().zip(&hashes) {
-            let p = h as u128 * lv.buckets as u128;
-            // SAFETY: the seeds of the level are stored consecutively
-            let s = unsafe {
-                self.seeds
-                    .get_seed(lv.first_seed as usize + (p >> 64) as usize)
-            };
-            values[i] = if s != 0 {
-                let pos = lv.pos(h, p as u64, s, self.layout_shift, lv.scale as u32);
-                // SAFETY: by construction, the remapping sequence contains
-                // one entry for each output of each level after the first
-                unsafe { self.remap.get_value_unchecked(lv.offset as usize + pos) }
-            } else {
-                // Very few keys are bumped also from the second level
-                self.get_slow(h0, second)
-            };
-        }
+        keys: I,
+    ) -> GetStream<'_, K, D, P, R, I::IntoIter> {
+        GetStream::new(self, keys.into_iter())
     }
 
     /// Returns whether the given key is bumped from the first level (for

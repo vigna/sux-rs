@@ -425,29 +425,38 @@ fn test_unaligned() -> Result<()> {
     Ok(())
 }
 
-/// Checks that batches of several lengths give the same values as single
+/// Checks that streams of several lengths return the same values as single
 /// queries, for keys in the set (the first half) and outside of it.
-fn check_batch<D: SeedStore, R: SliceByValue<Value = usize>>(
+fn check_stream<D: SeedStore, R: SliceByValue<Value = usize>>(
     phf: &PHastR<u64, D, Box<[LevelParams]>, R>,
     keys: &[u64],
 ) {
     let expected: Vec<usize> = keys.iter().map(|k| phf.get(k)).collect();
-    for len in [1, 2, 63, 64, 65, 127, 128, 129, 1000, keys.len().max(1)] {
+    for len in [1, 2, 63, 64, 65, 127, 128, 129, 1000, 1024, 1025, 1153] {
         for (keys, expected) in keys.chunks(len).zip(expected.chunks(len)).take(2000) {
-            let mut values = vec![usize::MAX; keys.len()];
-            phf.get_batch(keys, &mut values);
-            assert_eq!(values, expected);
+            assert!(phf.get_stream(keys).eq(expected.iter().copied()));
         }
     }
-    // Chunks of one key, and more chunks than keys
-    let mut values = vec![usize::MAX; keys.len()];
-    phf.get_batch_with::<1>(keys, &mut values);
-    assert_eq!(values, expected);
-    phf.get_batch(&keys[..0], &mut []);
+    assert!(phf.get_stream(keys).eq(expected.iter().copied()));
+
+    // The first part with next, and the rest with fold
+    for len in [0, 1, 64, 100, 1000, 1024, 2000] {
+        let len = len.min(keys.len());
+        // Keys can also be returned by value
+        let mut stream = phf.get_stream(keys.iter().copied());
+        assert_eq!(stream.len(), keys.len());
+        let mut values = vec![];
+        for i in 0..len {
+            values.extend(stream.next());
+            assert_eq!(stream.len(), keys.len() - i - 1);
+        }
+        stream.for_each(|value| values.push(value));
+        assert_eq!(values, expected);
+    }
 }
 
 #[test]
-fn test_batch() -> Result<()> {
+fn test_stream() -> Result<()> {
     // With very large buckets most keys are bumped, many of them more than
     // once, so all chunks handle bumped keys
     for (n, bucket_size) in [
@@ -460,36 +469,62 @@ fn test_batch() -> Result<()> {
         let keys: Vec<u64> = (0..2 * n as u64).collect();
         let builder = || PHastRBuilder::default().bucket_size(bucket_size);
         let phf = <PHastR<u64>>::try_par_new_with_builder(&keys[..n], builder(), no_logs![])?;
-        check_batch(&phf, &keys);
+        check_stream(&phf, &keys);
+        // Keys outside the original set, if it is empty
+        assert!(phf.get_stream(0..200).eq((0..200).map(|k| phf.get(k))));
         let phf = <PHastR<u64, BitFieldVec<Box<[usize]>>>>::try_par_new_with_builder(
             &keys[..n],
             builder().seed_bits(10).log2_slice_len(11),
             no_logs![],
         )?;
-        check_batch(&phf, &keys);
-        check_batch(&phf.try_into_unaligned()?, &keys);
+        check_stream(&phf, &keys);
+        check_stream(&phf.try_into_unaligned()?, &keys);
     }
     Ok(())
 }
 
+/// Keys that own memory, returned by value or by reference.
 #[test]
-fn test_batch_str() -> Result<()> {
+fn test_stream_str() -> Result<()> {
     let keys: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
     let phf = <PHastR<str>>::try_par_new(&keys, no_logs![])?;
-    let mut values = vec![0; keys.len()];
-    phf.get_batch(&keys, &mut values);
-    for (key, &value) in keys.iter().zip(&values) {
-        assert_eq!(value, phf.get(key.as_str()));
-    }
+    let expected: Vec<usize> = keys.iter().map(|k| phf.get(k.as_str())).collect();
+    assert!(
+        phf.get_stream(keys.iter().map(String::as_str))
+            .eq(expected.iter().copied())
+    );
+    assert!(phf.get_stream(keys).eq(expected));
     Ok(())
 }
 
+/// The iterator on the keys is not advanced before the first value is
+/// requested, it is advanced by a bounded number of keys, and it is not used
+/// after its end.
 #[test]
-#[should_panic(expected = "must be the same")]
-fn test_batch_different_lengths() {
-    let keys = [0_u64, 1, 2];
-    let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![]).unwrap();
-    phf.get_batch(&keys, &mut [0; 2]);
+fn test_stream_advance() -> Result<()> {
+    let keys: Vec<u64> = (0..10_000).collect();
+    let phf = <PHastR<u64>>::try_par_new(&keys, no_logs![])?;
+    for n in [0, 10, 64, 128, 1000, 1024, 5000] {
+        let read = std::cell::Cell::new(0);
+        // Not fused, and without an upper bound
+        let iter = std::iter::from_fn(|| {
+            read.set(read.get() + 1);
+            (read.get() != n + 1).then(|| keys[read.get() % 10_000])
+        });
+        let mut stream = phf.get_stream(iter);
+        assert_eq!(read.get(), 0);
+        for i in 0..n {
+            assert!(stream.next().is_some());
+            // The bound in the documentation of get_stream
+            assert!(read.get() <= i + 1 + 1152);
+        }
+        for _ in 0..200 {
+            assert_eq!(stream.next(), None);
+            assert_eq!(stream.size_hint(), (0, Some(0)));
+        }
+        assert_eq!(read.get(), n + 1);
+    }
+    Ok(())
 }
 
 #[test]

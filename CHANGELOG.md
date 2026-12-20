@@ -4,14 +4,14 @@
 
 ### New
 
-- `PHastR::get_batch` computes the values of a slice of keys. On functions
-  that do not fit in the cache it is much faster than calling `PHastR::get` in
-  a loop, as it prefetches memory.
+- `PHastR::get_stream` returns an iterator on the values of the keys returned by
+  an iterator. On functions that do not fit in the cache it is much faster than
+  calling `PHastR::get` on each key, as it prefetches memory.
 
-- `Mphf::index_batch`, `PHunc::get_batch`, and `PHunc::index_batch` provide
-  batched queries for functions based on a minimal perfect hash function; the
-  default implementation of `Mphf::index_batch` calls `Mphf::index` on each
-  key, and that of `PHastR` uses `PHastR::get_batch`.
+- `Mphf::index_stream`, `PHunc::get_stream`, and `PHunc::index_stream` provide
+  streams of queries for functions based on a minimal perfect hash function; the
+  default implementation of `Mphf::index_stream` calls `Mphf::index` on each
+  key, and that of `PHastR` uses `PHastR::get_stream`.
 
 ### Changed
 
