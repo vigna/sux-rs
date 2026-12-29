@@ -19,6 +19,13 @@
   anymore. The feature `aarch64_prefetch` is deprecated, and it has no
   effect.
 
+### Fixed
+
+- With 128-bit signatures, `Fuse3NoShards` sorted keys by a part of the
+  signature unrelated to the first vertex of an edge, so sorting did not
+  improve the locality of memory accesses. Construction is now faster (about
+  30% on a billion keys); queries and serialized structures are not affected.
+
 ## [0.15.7] - 2026-12-17
 
 ### New

@@ -1414,7 +1414,7 @@ mod fuse {
 
         #[inline(always)]
         fn sort_key(&self, sig: [u64; 2]) -> usize {
-            fixed_point_inv_128!(sig[1], self.l)
+            fixed_point_inv_128!(sig[0], self.l)
         }
 
         #[inline(always)]
@@ -2342,7 +2342,7 @@ mod fuse {
     #[cfg(all(test, target_pointer_width = "64"))]
     mod tests {
         use super::super::{AUG_SUCCESS_PROB, ShardEdge, aug_rank_threshold, aug_success_prob};
-        use super::{Fuse3Shards, FuseAug3FullSigs, FuseAug3Shards};
+        use super::{Fuse3NoShards, Fuse3Shards, FuseAug3FullSigs, FuseAug3Shards};
 
         #[test]
         fn test_deprecated_types_are_equivalent() {
@@ -2374,6 +2374,44 @@ mod fuse {
                     assert_eq!(c.edge(sig), d.edge(sig));
                     assert_eq!(c.sort_key(sig), d.sort_key(sig));
                 }
+            }
+        }
+
+        #[test]
+        fn test_sort_key_is_first_segment() {
+            // Sorting signatures improves locality only if the sort key is the
+            // segment of the first vertex
+            use super::{Fuse3FullSigs, FuseLge3FullSigs, FuseLge3Shards};
+            use crate::utils::Sig;
+            use rand::rngs::SmallRng;
+            use rand::{RngExt, SeedableRng};
+
+            fn check<S: Sig, E: ShardEdge<S, 3>>(n: usize, mut sig: impl FnMut() -> S) {
+                let mut se = E::default();
+                se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
+                se.set_up_graphs(n, n.div_ceil(se.num_shards()));
+                let seg_size = se.num_vertices() / (se.num_sort_keys() + 2);
+                for _ in 0..1000 {
+                    let sig = sig();
+                    assert_eq!(
+                        se.sort_key(sig),
+                        se.local_edge(se.local_sig(sig))[0] / seg_size,
+                        "{}, n = {n}",
+                        core::any::type_name::<E>()
+                    );
+                }
+            }
+
+            let mut rng = SmallRng::seed_from_u64(0);
+            for n in [1000, 300_000, 3_000_000, 300_000_000, 3_000_000_000] {
+                check::<[u64; 1], Fuse3NoShards>(n, || rng.random());
+                check::<[u64; 2], Fuse3NoShards>(n, || rng.random());
+                check::<[u64; 2], Fuse3Shards>(n, || rng.random());
+                check::<[u64; 2], Fuse3FullSigs>(n, || rng.random());
+                check::<[u64; 2], FuseAug3Shards>(n, || rng.random());
+                check::<[u64; 2], FuseAug3FullSigs>(n, || rng.random());
+                check::<[u64; 2], FuseLge3Shards>(n, || rng.random());
+                check::<[u64; 2], FuseLge3FullSigs>(n, || rng.random());
             }
         }
 
