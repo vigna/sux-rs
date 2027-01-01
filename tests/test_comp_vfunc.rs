@@ -546,8 +546,13 @@ mod corr_graph_regime {
                 retry_prob,
             )
         }
-        fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool) {
-            <Fuse3NoShards as ShardEdge<[u64; 2], 3>>::set_up_graphs(&mut self.0, n, max_shard)
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            <Fuse3NoShards as ShardEdge<[u64; 2], 3>>::set_up_graphs(
+                &mut self.0,
+                n,
+                max_shard,
+                retry_prob,
+            )
         }
         fn set_up_corr_graphs(
             &mut self,
@@ -556,6 +561,7 @@ mod corr_graph_regime {
             max_shard_edges: usize,
             clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
             assert_eq!(
                 num_keys, N,
@@ -568,6 +574,7 @@ mod corr_graph_regime {
                 max_shard_edges,
                 clump,
                 num_failures,
+                retry_prob,
             )
         }
         fn shard_high_bits(&self) -> u32 {

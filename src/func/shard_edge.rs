@@ -76,8 +76,8 @@
 //!
 //! - [`Fuse3NoShards`] is like [`Fuse3Shards`] but does not use sharding. It is
 //!   thus mostly equivalent to [“Binary Fuse Filters: Fast and Smaller Than
-//!   Xor Filters”], albeit for large key sets the space overhead will be lower,
-//!   as we use a better expansion factor.
+//!   Xor Filters”], albeit the space overhead will be lower, and retries will
+//!   be less frequent, as we use a better estimate of the size of the graph.
 //!
 //! - [`FuseAug3FullSigs`]: when building functions with more than about ten
 //!   billion keys, the probability that [`FuseAug3Shards`] finds duplicate
@@ -116,6 +116,9 @@ use mem_dbg::*;
 use num_primitive::{PrimitiveNumberAs, PrimitiveUnsigned};
 use rdst::RadixKey;
 use std::fmt::Display;
+
+mod fuse_params;
+use fuse_params::{FuseGraphs, FuseParams};
 
 /// Shard and edge logic.
 ///
@@ -208,10 +211,11 @@ pub unsafe trait ShardEdge<S, const K: usize>:
     /// information.
     ///
     /// `retry_prob` is the maximum acceptable probability that a construction
-    /// attempt has to be retried because a shard contains duplicate edges
-    /// (duplicate local signatures are not covered by this bound). Sharded
-    /// implementations should limit sharding so that this bound is
-    /// satisfied; implementations that do not shard can ignore it.
+    /// attempt has to be retried because the graph of some shard is not
+    /// solvable (duplicate local signatures are not covered by this bound).
+    /// Sharded implementations should limit sharding so that the bound can be
+    /// satisfied by [`set_up_graphs`]; implementations that do not shard can
+    /// ignore it.
     ///
     /// This method can be called multiple times. For example, it can be used to
     /// precompute the number of shards so to optimize a [`SigStore`] by using
@@ -224,6 +228,7 @@ pub unsafe trait ShardEdge<S, const K: usize>:
     /// [`VBuilder`](crate::func::VBuilder).
     ///
     /// [`num_shards`]: ShardEdge::num_shards
+    /// [`set_up_graphs`]: ShardEdge::set_up_graphs
     /// [`shard_high_bits`]: ShardEdge::shard_high_bits
     /// [`SigStore`]: crate::utils::SigStore
     /// [ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to Trillions of Keys]: https://arxiv.org/abs/2503.18397
@@ -240,11 +245,24 @@ pub unsafe trait ShardEdge<S, const K: usize>:
     /// satisfies the removed edges. Graphs solved by augmented peeling can be
     /// much denser than peelable graphs.
     ///
+    /// `retry_prob` is the maximum acceptable probability that a construction
+    /// attempt has to be retried because the graph of some shard is not
+    /// solvable, as in [`set_up_shards`]. Implementations should use it to
+    /// choose the parameters of the graphs.
+    ///
     /// This method can be called multiple times. For example, it can be used to
     /// precompute data and then refine it.
     ///
     /// [`set_up_shards`]: ShardEdge::set_up_shards
-    fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool);
+    fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool);
+
+    /// Returns the retry probability to be used for `n` keys if the user does
+    /// not specify it.
+    ///
+    /// The default implementation returns [`DEFAULT_RETRY_PROB`].
+    fn default_retry_prob(_n: usize) -> f64 {
+        DEFAULT_RETRY_PROB
+    }
 
     /// Sets up the edge logic for a *correlated multi-edge* build, where each
     /// key contributes several correlated edges, as in
@@ -263,14 +281,18 @@ pub unsafe trait ShardEdge<S, const K: usize>:
     ///   *k*ᵢ is the number of edges contributed by the *i*-th key of the
     ///   shard (the average number of edges contributed by the key of a
     ///   random edge, which is one when each key contributes a single edge);
-    ///   correlated edges raise the peelability threshold proportionally to
-    ///   the square root of this quantity.
+    ///   correlated edges raise the peelability threshold by a quantity that,
+    ///   in first approximation, is proportional to the square root of this
+    ///   value.
     ///
     /// * `num_failures` - number of previous construction attempts that
     ///   failed because a shard was unsolvable; implementations should make
     ///   the graph sparser at each failure, so that the construction
     ///   eventually succeeds even on distributions of edges that make the
     ///   graph harder to peel than expected.
+    ///
+    /// * `retry_prob` - the maximum acceptable probability of a retry, as in
+    ///   [`set_up_graphs`].
     ///
     /// Returns `(c, aug)` analogously to [`set_up_graphs`] and stores per-shard
     /// layout in `self`.
@@ -289,6 +311,7 @@ pub unsafe trait ShardEdge<S, const K: usize>:
         _max_shard_edges: usize,
         _clump: f64,
         _num_failures: usize,
+        _retry_prob: f64,
     ) -> (f64, bool) {
         const {
             assert!(
@@ -440,6 +463,10 @@ pub const LOG2_MAX_SHARDS: u32 = 16;
 /// can be removed without affecting their semantics.
 pub const MAX_LOCAL_SIG_FUNC_KEYS: u64 = 10_000_000_000;
 
+/// The default value of the probability of a retry (see
+/// [`ShardEdge::default_retry_prob`]).
+pub const DEFAULT_RETRY_PROB: f64 = 0.05;
+
 /// The maximum probability that the largest shard selected by
 /// [`sharding_high_bits`] exceeds the average shard size by more than a
 /// factor 1 + ε.
@@ -496,112 +523,93 @@ fn min_fuse_high_bits(name: &str, n: usize) -> u32 {
     min_high_bits
 }
 
-/// Returns the number of vertices ⌈`c` · `num_edges`⌉ of a graph with
-/// `num_edges` edges and expansion factor `c`.
+/// Returns the size that the largest of 2<sup>`high_bits`</sup> shards
+/// exceeds with probability at most [`SHARD_EXCESS_PROB`] when sharding `n`
+/// keys at random.
+///
+/// We use the bound of [`sharding_high_bits`], solved for ε.
+fn max_shard_bound(n: usize, high_bits: u32) -> usize {
+    if high_bits == 0 {
+        return n;
+    }
+    let num_shards = (high_bits as f64).exp2();
+    let avg = n as f64 / num_shards;
+    // We solve ε² = r(2 + ε)
+    let r = (num_shards / SHARD_EXCESS_PROB).ln() / avg;
+    let eps = (r + (r * r + 8.0 * r).sqrt()) / 2.0;
+    (avg * (1.0 + eps)).ceil() as usize
+}
+
+/// The maximum number of vertices of a graph for [`ShardEdge`]
+/// implementations using `u32` vertices.
+const MAX_U32_VERTICES: u128 = 1 << 32;
+
+/// Returns the number of shard high bits for `n` keys when shards are
+/// peelable fuse graphs with `u32` vertices.
+///
+/// This is the largest number satisfying [`sharding_high_bits`] for which
+/// there are graphs with a small space overhead (see [`FuseGraphs`]) that are
+/// all peelable with probability at least 1 − `retry_prob`.
 ///
 /// # Panics
 ///
-/// If the number of vertices is larger than `max_vertices` + 1; `name` is
-/// the name of the [`ShardEdge`] used in the panic message.
-fn num_vertices(name: &str, c: f64, num_edges: usize, max_vertices: u128) -> u128 {
-    let num_vertices = (c * num_edges as f64).ceil() as u128;
-    assert!(
-        num_vertices <= max_vertices + 1,
-        "{name} does not support more than {} vertices, but you are requesting {num_vertices}",
-        max_vertices + 1
-    );
-    num_vertices
+/// If shards would need too many vertices; `name` is the name of the
+/// [`ShardEdge`] used in the panic message.
+fn fuse_high_bits(name: &str, n: usize, eps: f64, retry_prob: f64, sig_bits: Option<u32>) -> u32 {
+    let min_high_bits = min_fuse_high_bits(name, n);
+    let max_high_bits = sharding_high_bits(n, eps).min(LOG2_MAX_SHARDS);
+    (min_high_bits.max(1)..=max_high_bits)
+        .rev()
+        .find(|&high_bits| {
+            FuseGraphs::new(
+                n,
+                1 << high_bits,
+                max_shard_bound(n, high_bits),
+                sig_bits,
+                MAX_U32_VERTICES,
+            )
+            .are_feasible(retry_prob)
+        })
+        .unwrap_or(min_high_bits)
 }
 
-/// Returns the number 𝓁 of segments in which the first vertex of an edge can
-/// lie in a fuse graph with segments of size 2<sup>`log2_seg_size`</sup> and
-/// at least `num_vertices` vertices (the graph has 𝓁 + 2 segments).
-fn fuse_l(num_vertices: u128, log2_seg_size: u32) -> u128 {
-    num_vertices
-        .div_ceil(1 << log2_seg_size)
-        .saturating_sub(2)
-        .max(1)
-}
-
-/// The maximum number of edges of the fuse graphs whose number of segments
-/// is adjusted by [`fuse_l_peelable`].
-const PEELABLE_MAX_EDGES: usize = 100_000;
-
-/// Returns the smallest number of segments 𝓁′ ≥ `l` in which the first
-/// vertex of an edge can lie such that a fuse graph with `num_edges` edges
-/// and segments of size *s* = 2<sup>`log2_seg_size`</sup>, sharded into
-/// `num_shards` shards, is peelable with probability at least ≈70%.
+/// Returns the parameters of the given graphs (see [`FuseGraphs::params`])
+/// and the resulting expansion factor, adding `extra_density` · *m* / *s*
+/// segments, rounded up, where *m* is the maximum number of edges of a graph
+/// and *s* is the segment size.
 ///
-/// The peelability of a fuse graph depends on the density 𝓁 · *s* /
-/// `num_edges` of its first 𝓁 segments. Since 𝓁 is obtained by rounding
-/// the number of vertices to a multiple of *s* and then subtracting the two
-/// final segments, this density can be up to 2*s* / `num_edges` smaller than
-/// the expansion factor. On graphs with a few dozen segments the difference
-/// is large enough to make almost all construction attempts fail at some
-/// sizes, so we compare the density with an empirical threshold law: an
-/// asymptotic threshold, minus a bonus for the lightly loaded end segments
-/// of short graphs, plus a term for the fluctuations of the load of the 𝓁 ·
-/// `num_shards` segments, which decreases with *s*.
+/// # Panics
 ///
-/// On graphs with more than [`PEELABLE_MAX_EDGES`] edges the rounding has
-/// negligible effects and `l` is returned unchanged.
-fn fuse_l_peelable(l: u128, num_edges: usize, log2_seg_size: u32, num_shards: usize) -> u128 {
-    if num_edges > PEELABLE_MAX_EDGES {
-        return l;
-    }
-    // Constants of the threshold law: asymptotic threshold, bonus of the
-    // final segments and its decay, and fluctuation term
-    const C_INF: f64 = 1.0908012824839475;
-    const END_BONUS: f64 = 0.426709947971467;
-    const END_DECAY: f64 = 3.0276193196246166;
-    const FLUCT: f64 = 0.2048487576749646;
-    const FLUCT_SEG_EXP: f64 = 0.44627684139096313;
-    const FLUCT_LOG_EXP: f64 = 0.8862899551924789;
-    let s = (1_u64 << log2_seg_size) as f64;
-    let e = num_edges.max(1) as f64;
-    let threshold = |l: f64| {
-        let segments = (l * num_shards as f64).max(2.0);
-        C_INF - END_BONUS * (-(l - 2.0) / END_DECAY).exp()
-            + FLUCT * s.powf(-FLUCT_SEG_EXP) * segments.ln().powf(FLUCT_LOG_EXP)
+/// If the graphs would need too many vertices; `name` is the name of the
+/// [`ShardEdge`] used in the panic message.
+fn fuse_params(
+    name: &str,
+    graphs: FuseGraphs,
+    retry_prob: f64,
+    extra_density: f64,
+) -> (FuseParams, f64) {
+    // The overall number of vertices must fit a usize
+    let max_vertices = graphs
+        .max_vertices
+        .min(usize::MAX as u128 / graphs.num_shards as u128);
+    let graphs = FuseGraphs {
+        max_vertices,
+        ..graphs
     };
-    let mut peelable_l = 1.0;
-    while peelable_l * s / e < threshold(peelable_l) {
-        peelable_l += 1.0;
-    }
-    l.max(peelable_l as u128)
-}
-
-/// Returns the number of segments in which the first vertex of an edge can
-/// lie for a fuse graph with *correlated* edges, as in
-/// [`CompVFunc`](crate::func::CompVFunc), given the number of segments `l`
-/// obtained from the expansion factor.
-///
-/// The graph has `num_edges` edges and segments of size *s* =
-/// 2<sup>`log2_seg_size`</sup>, and it is sharded into `num_shards`
-/// shards; see [`ShardEdge::set_up_corr_graphs`] for the meaning of `clump`
-/// and `num_failures`.
-///
-/// Correlated edges make the load of segments fluctuate more, raising the
-/// peelability threshold by a quantity proportional to √(`clump` / *s*). The
-/// number of segments is increased, if necessary, so that the density 𝓁 ·
-/// *s* / `num_edges` of the first 𝓁 segments reaches an empirical threshold
-/// law at which ≈70% of the construction attempts succeed. Moreover, each
-/// previous failure increases the density by 0.01, so that the construction
-/// eventually succeeds even if the law underestimates the threshold.
-fn fuse_l_corr(
-    l: u128,
-    num_edges: usize,
-    log2_seg_size: u32,
-    num_shards: usize,
-    clump: f64,
-    num_failures: usize,
-) -> u128 {
-    let s = (1_u64 << log2_seg_size) as f64;
-    let e = num_edges.max(1) as f64;
-    // An estimate of the overall number of segments
-    let est_l = (1.1 * e / s * num_shards as f64).max(3.0);
-    let threshold = 1.0949 + 0.1844 * (clump / s).sqrt() * est_l.ln().powf(1.05735);
-    l.max((threshold * e / s).ceil() as u128) + num_failures as u128 * (0.01 * e / s).ceil() as u128
+    let max_edges = graphs.max_edges as f64;
+    let params = graphs.params(retry_prob).and_then(|mut params| {
+        let extra = extra_density * max_edges / (params.log2_seg_size as f64).exp2();
+        params.l = params.l.checked_add(extra.ceil() as u32)?;
+        (params.num_vertices() <= max_vertices).then_some(params)
+    });
+    let Some(params) = params else {
+        panic!(
+            "{name} does not support shards with {} edges: they would need more than {max_vertices} vertices",
+            graphs.max_edges
+        );
+    };
+    let c = params.num_vertices() as f64 / max_edges.max(1.0);
+    (params, c)
 }
 
 /// The complementary error function, with fractional error less than
@@ -660,11 +668,15 @@ fn aug_rank_threshold(l: f64) -> f64 {
 /// The attempt fails if there are duplicate edges (the graph has 𝓁*s*³
 /// possible edges) or if the linear system is unsolvable. The probability
 /// that there are no duplicate edges is approximately
-/// exp(−*m*(*m* − 1) / 2𝓁*s*³), where *m* = `num_edges`.
+/// exp(−*m*(*m* − 1) / 2𝓁*s*³), where *m* = `num_edges`. We estimate in the
+/// same way the probability that there are no sets of four distinct edges in
+/// which each vertex appears an even number of times, which are the smallest
+/// sets, besides duplicates, whose equations are linearly dependent.
 ///
-/// We model the probability that the system is solvable as Φ((*x* − μ) / σ),
-/// where *x* = 𝓁*s* / *m* is the density, Φ is the standard normal
-/// distribution function (computed as Φ(*z*) = erfc(−*z* / √2) / 2), and:
+/// We model the probability that the system is otherwise solvable as
+/// Φ((*x* − μ) / *f*(𝓁)σ), where *x* = 𝓁*s* / *m* is the density, Φ is the
+/// standard normal distribution function (computed as Φ(*z*) = erfc(−*z* /
+/// √2) / 2), and:
 ///
 /// - μ = θ(𝓁) + (`A0` + `A1` (ln 𝓁)<sup>`A2`</sup>) (1 + `A3` / *s*) / *s*,
 ///   where θ(𝓁) is the [rank threshold] for *s* → ∞. The correction accounts
@@ -679,10 +691,15 @@ fn aug_rank_threshold(l: f64) -> f64 {
 ///   within 1% of `G` for 𝓁 ≥ 20. The second term is a fluctuation term that
 ///   decreases quickly with *s*.
 ///
-/// The constants have been fitted by maximum likelihood on about 1.6 million
-/// simulated systems with 2³ ≤ *s* ≤ 2¹⁴ and 1 ≤ 𝓁 ≤ 1536. Where the
-/// predicted probability of success is between 50% and 99%, it is within 1.5
-/// points of the observed one, or conservative by about 3 points.
+/// - *f*(𝓁) is a correction that makes the law accurate also when failures are
+///   rare. It is larger than one when 𝓁 = 1, and it decreases slowly with 𝓁
+///   for longer graphs.
+///
+/// The constants of μ and σ have been fitted by maximum likelihood on about
+/// 1.6 million simulated systems with 2³ ≤ *s* ≤ 2¹⁴ and 1 ≤ 𝓁 ≤ 1536, and
+/// those of *f* on about two million more. On independent simulations with a
+/// probability of failure of a few points or less, the mean absolute error is
+/// about 0.03 points.
 ///
 /// [rank threshold]: aug_rank_threshold
 fn aug_success_prob(num_edges: usize, l: u128, log2_seg_size: u32) -> f64 {
@@ -698,12 +715,29 @@ fn aug_success_prob(num_edges: usize, l: u128, log2_seg_size: u32) -> f64 {
     let s = (1_u64 << log2_seg_size) as f64;
     let l = l as f64;
     let m = num_edges.max(1) as f64;
-    let no_dup = (-m * (m - 1.0) / (2.0 * l * s * s * s)).exp();
+    let dups = m * (m - 1.0) / (2.0 * l * s * s * s);
+
+    // The number of sets of four distinct edges in which each vertex appears
+    // an even number of times: the edges have the same first segment, or two
+    // different first segments at distance one or two
+    let t = s * (s - 1.0);
+    let sets = l * t * t * (t + 0.75 * s)
+        + (l - 1.0) * s.powi(4) * (s - 1.0) * (2.0 * s - 1.0)
+        + (l - 2.0).max(0.0) * s.powi(4) * t / 2.0;
+    let quads = m * (m - 1.0).max(0.0) * (m - 2.0).max(0.0) * (m - 3.0).max(0.0) * sets
+        / (l * s * s * s).powi(4);
+
     let mu = aug_rank_threshold(l) + (A0 + A1 * l.ln().powf(A2)) * (1.0 + A3 / s) / s;
     let g = G * (1.0 - (-(l + G_SHIFT) / LAMBDA).exp());
     let sigma = (g * g / (l * s) + H * H / s.powf(H_S_EXP)).sqrt();
-    let solvable = 0.5 * erfc(-(l * s / m - mu) / (sigma * std::f64::consts::SQRT_2));
-    no_dup * solvable
+    let f = if l == 1.0 {
+        1.223 - 4.785 / s.max(512.0).sqrt()
+    } else {
+        let u = (l.min(52.0) - 8.0).max(0.0);
+        1.0344 - 0.025 * (2.0 - l).exp() + 0.274 * (-u / 42.92).exp_m1()
+    };
+    let solvable = 0.5 * erfc(-(l * s / m - mu) / (f * sigma * std::f64::consts::SQRT_2));
+    (-dups - quads).exp() * solvable
 }
 
 /// Returns an estimate of the fraction of edges removed by augmented peeling
@@ -727,52 +761,57 @@ fn aug_removed_frac(l: u128, log2_seg_size: u32) -> f64 {
 /// the graphs sized by [`aug_fuse_params`] (see [`aug_removed_frac`]).
 ///
 /// The cost of the final dense system grows with the cube of the number of
-/// removed edges. The bound has no effect on the shards of
-/// [`FuseAug3Shards`], which contain fewer than 1.3 million keys, but it
-/// avoids pathologically slow constructions if the sizing is used for larger
-/// graphs.
+/// removed edges, and beyond this value it dominates the construction time.
+/// The bound has no effect on the shards of [`FuseAug3Shards`], which contain
+/// fewer than 1.3 million keys, with the default retry probability.
 const AUG_MAX_REMOVED: f64 = 8192.0;
-
-/// The probability that a construction attempt succeeds (that is, that all
-/// shards are solvable) targeted by [`FuseAug3Shards`] and
-/// [`FuseAug3FullSigs`] when using augmented peeling.
-const AUG_SUCCESS_PROB: f64 = 0.7;
 
 /// Returns the log₂ of the segment size and the number 𝓁 of segments in
 /// which the first vertex of an edge can lie that minimize the number of
-/// vertices (𝓁 + 2)*s* of a fuse graph with `num_edges` edges, subject to
-/// the condition that a construction attempt by augmented peeling succeeds
-/// with probability at least `success_prob` (see [`aug_success_prob`]).
+/// vertices (𝓁 + 2)*s* of `num_shards` fuse graphs with `num_edges` edges,
+/// subject to the condition that a construction attempt by augmented peeling
+/// fails with probability at most `retry_prob` (see [`aug_success_prob`]).
+///
+/// As in the case of peelable graphs, values of `retry_prob` larger than 1/2
+/// are treated as 1/2. If the condition cannot be satisfied, the smallest
+/// probability possible is used, up to a factor of two.
 ///
 /// Graphs whose estimated number of removed edges is larger than
 /// [`AUG_MAX_REMOVED`] are discarded, unless no graph satisfies the bound.
-fn aug_fuse_params(num_edges: usize, success_prob: f64) -> (u32, u128) {
+fn aug_fuse_params(num_edges: usize, num_shards: usize, retry_prob: f64) -> (u32, u128) {
     let m = num_edges.max(1);
     // Smaller segments have too many duplicate edges
     let min_log2_seg_size = ((m as f64).sqrt().log2() as u32).saturating_sub(1).max(1);
     let max_log2_seg_size = m.ilog2().max(min_log2_seg_size) + 1;
-    // The best graph overall, and the best one whose estimated number of
-    // removed edges is within AUG_MAX_REMOVED
-    let mut best_any: Option<(u128, u32, u128)> = None;
-    let mut best: Option<(u128, u32, u128)> = None;
-    for log2_seg_size in min_log2_seg_size..=max_log2_seg_size {
-        let max_l = 4 * (m as u128 >> log2_seg_size) + 16;
-        let Some(l) = (1..=max_l).find(|&l| aug_success_prob(m, l, log2_seg_size) >= success_prob)
-        else {
-            continue;
-        };
-        let num_vertices = (l + 2) << log2_seg_size;
-        if best_any.is_none_or(|(v, _, _)| num_vertices < v) {
-            best_any = Some((num_vertices, log2_seg_size, l));
+    // An attempt succeeds only if all shards are solvable
+    let mut ln_success_prob = (-retry_prob.min(0.5)).ln_1p() / num_shards as f64;
+    loop {
+        // The best graph overall, and the best one whose estimated number of
+        // removed edges is within AUG_MAX_REMOVED
+        let mut best_any: Option<(u128, u32, u128)> = None;
+        let mut best: Option<(u128, u32, u128)> = None;
+        for log2_seg_size in min_log2_seg_size..=max_log2_seg_size {
+            let max_l = 4 * (m as u128 >> log2_seg_size) + 16;
+            let Some(l) = (1..=max_l)
+                .find(|&l| aug_success_prob(m, l, log2_seg_size).ln() >= ln_success_prob)
+            else {
+                continue;
+            };
+            let num_vertices = (l + 2) << log2_seg_size;
+            if best_any.is_none_or(|(v, _, _)| num_vertices < v) {
+                best_any = Some((num_vertices, log2_seg_size, l));
+            }
+            if m as f64 * aug_removed_frac(l, log2_seg_size) <= AUG_MAX_REMOVED
+                && best.is_none_or(|(v, _, _)| num_vertices < v)
+            {
+                best = Some((num_vertices, log2_seg_size, l));
+            }
         }
-        if m as f64 * aug_removed_frac(l, log2_seg_size) <= AUG_MAX_REMOVED
-            && best.is_none_or(|(v, _, _)| num_vertices < v)
-        {
-            best = Some((num_vertices, log2_seg_size, l));
+        if let Some((_, log2_seg_size, l)) = best.or(best_any) {
+            return (log2_seg_size, l);
         }
+        ln_success_prob *= 2.0;
     }
-    let (_, log2_seg_size, l) = best.or(best_any).expect("no feasible fuse graph");
-    (log2_seg_size, l)
 }
 
 /// Checks that the vertices of a shard can be represented by a `u32` and
@@ -812,42 +851,43 @@ mod fuse {
     /// Hypergraph–Based Data Structures to Trillions of Keys]”) to shard keys
     /// and then fuse 3-hypergraphs (see “[Dense Peelable Random Uniform
     /// Hypergraphs]”) on sharded keys, giving a space overhead of about 10.5%
-    /// for large key sets (from about two billion keys); smaller key sets have
-    /// a slightly larger overhead. Duplicate edges are possible, which limits
-    /// the amount of possible sharding.
-    ///
-    /// To keep the expansion factor close to its minimum value (1.105), in the
-    /// peeling regime shards are never smaller than 10⁷ keys. In the
-    /// augmented-peeling regime (up to 2 · 10⁷ keys, see below) shards are
-    /// much smaller, and the probability of a construction retry caused by a
-    /// duplicate edge is not limited by the configured bound: it is instead
-    /// accounted for, together with the probability of an unsolvable system,
-    /// when sizing the graphs.
+    /// for large key sets; it is never larger than 11.25%, except on small key
+    /// sets. Duplicate edges are possible, which limits the amount of possible
+    /// sharding.
     ///
     /// In a fuse graph there are 𝓁 + 2 *segments* of size *s*. A random edge is
     /// chosen by selecting a first segment *f* uniformly at random among the
     /// first 𝓁, and then choosing uniformly and at random a vertex in the
     /// segments *f*, *f* + 1 and *f* + 2. The probability of duplicates thus
-    /// increases as segments gets smaller. This implementation uses a new
-    /// empirical estimate of segment sizes to obtain much better sharding than
-    /// previously possible.
+    /// increases as segments get smaller. On the other hand, larger segments
+    /// make construction slower, and for a given number of keys they make the
+    /// two last segments, which contain few edges, waste more space.
+    ///
+    /// The number of shards, the size of the segments, and their number are
+    /// chosen together so that the estimated probability that a construction
+    /// attempt fails is at most
+    /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob). We use
+    /// an empirical law for the probability that a fuse graph with a given
+    /// number of edges is not peelable, which has been fitted on a model of
+    /// peeling on finite graphs and checked by simulation, and an estimate of
+    /// the probability of duplicate edges. We use the largest number of shards
+    /// for which the bound can be satisfied using at most 1.1125 vertices per
+    /// key, and then the largest segments using at most 1.105 vertices per key,
+    /// as large segments reduce the probability of duplicate edges; if this is
+    /// impossible, we minimize the number of vertices.
     ///
     /// Edges are generated from 64-bit local signatures, so a fuse graph
     /// has at most 2⁶⁴ distinct edges. When 𝓁s³ ≥ 2⁶⁴ the map from local
     /// signatures to edges is injective: a duplicate edge can only come
-    /// from a duplicate local signature. With the segment-size estimate of
-    /// this implementation, the injective regime starts at shards of ≈10⁸
-    /// keys. For smaller shards the amount of sharding is limited so that
-    /// the probability of a construction retry caused by a duplicate edge
-    /// is at most [`Fuse3Shards::DUP_EDGE_RETRY_PROB`] (or the bound set with
-    /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob)).
+    /// from a duplicate local signature. With the segments chosen by this
+    /// implementation, the injective regime starts at shards of ≈10⁸ keys.
     ///
     /// Below a few dozen million keys, peelable fuse graphs have a higher space
-    /// overhead, and since shards cannot be smaller than 10⁷ keys, construction
-    /// is sequential. Up to 2 · 10⁷ keys this construction thus uses up to
-    /// eight shards of at least 200,000 keys, or sixteen shards of at least
-    /// 400,000 keys, and, following a suggestion by Stefan Walzer, Stefan
-    /// Hermann, and Markus Wünstel, solves them by *augmented peeling*:
+    /// overhead, and they cannot be sharded without increasing it, so
+    /// construction is sequential. Up to 2 · 10⁷ keys this construction thus
+    /// uses up to eight shards of at least 200,000 keys, or sixteen shards of
+    /// at least 400,000 keys, and, following a suggestion by Stefan Walzer,
+    /// Stefan Hermann, and Markus Wünstel, solves them by *augmented peeling*:
     /// whenever peeling gets stuck, it removes the first remaining edge in the
     /// leftmost segment containing edges and continues; at the end, the removed
     /// edges are satisfied by solving a small dense linear system whose
@@ -856,10 +896,15 @@ mod fuse {
     /// be much denser than peelable graphs. The segment size and the number of
     /// segments are chosen to minimize the number of vertices using a law for
     /// the threshold of solvability, derived by density evolution and corrected
-    /// for finite segments, so that a construction attempt succeeds with
-    /// probability at least ≈70%, duplicate edges included. The resulting space
-    /// overhead is close to that of large key sets, and construction is
-    /// parallel above 400,000 keys.
+    /// for finite segments, so that, also in this case, the estimated
+    /// probability that a construction attempt fails is at most
+    /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob). In this
+    /// regime the default value is 0.3, as retries are fast. The resulting
+    /// space overhead is close to that of large key sets, and construction is
+    /// parallel above 400,000 keys. If you set a small retry probability (in
+    /// practice, below 0.05), at some sizes the graphs would be larger than
+    /// those solved by peeling, or the dense systems would be too large: in
+    /// this case we use peeling.
     ///
     /// Augmented peeling is a transposed form of the *inactivation decoding*
     /// of Raptor codes, described by Amin Shokrollahi and Michael Luby in
@@ -870,8 +915,9 @@ mod fuse {
     /// aside as a symbolic value to be computed at the end.
     ///
     /// When a construction attempt fails the construction is retried with a
-    /// new seed: on average, between 1.1 and 1.35 attempts are necessary,
-    /// depending on the number of keys. [`VBuilder`](crate::func::VBuilder)
+    /// new seed: with the default retry probability about 1.1 attempts are
+    /// necessary on average, and never more than 1.43, depending on the number
+    /// of keys. [`VBuilder`](crate::func::VBuilder)
     /// allows up to 1000 attempts in this regime (instead of 100). If you
     /// need the fastest construction, you can use [`Fuse3Shards`] instead,
     /// trading some space for a faster construction.
@@ -958,8 +1004,7 @@ mod fuse {
         /// [`Self::MIN_AUG_SHARD_SIZE`] keys, or
         /// 2<sup>[`Self::LOG2_AUG_SHARDS`]</sup> shards of at least
         /// [`Self::MIN_MAX_AUG_SHARD_SIZE`] keys. Above this size we use
-        /// peeling, and we do not shard unless we can create shards of at
-        /// least [`Self::MIN_FUSE_SHARD`] keys.
+        /// peeling.
         const MAX_AUG_SIZE: usize = 20_000_000;
         /// The minimum number of keys of a shard solved by augmented peeling.
         ///
@@ -983,9 +1028,11 @@ mod fuse {
         /// More shards would increase parallelism, but they would have too
         /// few segments (see [`Self::MIN_AUG_SHARD_SIZE`]).
         const LOG2_AUG_SHARDS: u32 = 4;
-        /// When we shard and use peeling, we never create a shard smaller than
-        /// this.
-        const MIN_FUSE_SHARD: usize = 10_000_000;
+        /// The default probability of a retry when using augmented peeling.
+        ///
+        /// It is larger than [`DEFAULT_RETRY_PROB`], as in this regime key sets
+        /// are small and retries are fast.
+        const DEFAULT_AUG_RETRY_PROB: f64 = 0.3;
 
         /// Returns the number of shard high bits for `n` keys when using
         /// augmented peeling.
@@ -1000,35 +1047,95 @@ mod fuse {
             }
         }
 
-        /// Implements [`ShardEdge::set_up_graphs`] for this structure and for
-        /// [`FuseAug3FullSigs`]; `name` is used in panic messages.
-        fn set_up_graphs_named(&mut self, name: &str, n: usize, max_shard: usize) -> (f64, bool) {
-            let num_shards = <Self as ShardEdge<[u64; 2], 3>>::num_shards(self);
+        /// Implements [`ShardEdge::default_retry_prob`] for this structure and
+        /// for [`FuseAug3FullSigs`].
+        fn default_retry_prob(n: usize) -> f64 {
             if n <= Self::MAX_AUG_SIZE {
-                // An attempt succeeds only if all shards are solvable
+                Self::DEFAULT_AUG_RETRY_PROB
+            } else {
+                DEFAULT_RETRY_PROB
+            }
+        }
+
+        /// The maximum factor by which graphs solved by augmented peeling can
+        /// be larger than a graph solved by peeling.
+        ///
+        /// With the default retry probability, graphs solved by augmented
+        /// peeling are always smaller, except for a handful of keys. With small
+        /// retry probabilities, however, they must be much sparser, or
+        /// [`AUG_MAX_REMOVED`] would be exceeded.
+        const MAX_AUG_SPACE: f64 = 1.05;
+
+        /// Returns whether `n` keys should be solved by augmented peeling.
+        ///
+        /// `retry_prob` and `sig_bits` are the arguments of
+        /// [`set_up_shards_named`](Self::set_up_shards_named).
+        fn use_aug(n: usize, retry_prob: f64, sig_bits: Option<u32>) -> bool {
+            if n > Self::MAX_AUG_SIZE {
+                return false;
+            }
+            let num_shards = 1 << Self::aug_high_bits(n);
+            let max_shard = n.div_ceil(num_shards);
+            let (log2_seg_size, l) = aug_fuse_params(max_shard, num_shards, retry_prob);
+            if max_shard as f64 * aug_removed_frac(l, log2_seg_size) > AUG_MAX_REMOVED {
+                return false;
+            }
+            let num_vertices = ((l + 2) << log2_seg_size) as f64 * num_shards as f64;
+            FuseGraphs::new(n, 1, n, sig_bits, MAX_U32_VERTICES)
+                .params(retry_prob)
+                .is_none_or(|p| num_vertices <= Self::MAX_AUG_SPACE * p.num_vertices() as f64)
+        }
+
+        /// Implements [`ShardEdge::set_up_shards`] for this structure and for
+        /// [`FuseAug3FullSigs`]; `name` is used in panic messages, and
+        /// `sig_bits` is the number of bits of local signatures, or [`None`] if
+        /// they are full signatures.
+        fn set_up_shards_named(
+            &mut self,
+            name: &str,
+            n: usize,
+            eps: f64,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
+        ) {
+            self.shard_bits_shift = 63
+                - if Self::use_aug(n, retry_prob, sig_bits) {
+                    Self::aug_high_bits(n)
+                } else {
+                    fuse_high_bits(name, n, eps, retry_prob, sig_bits)
+                };
+        }
+
+        /// Implements [`ShardEdge::set_up_graphs`] for this structure and for
+        /// [`FuseAug3FullSigs`]; see
+        /// [`set_up_shards_named`](Self::set_up_shards_named) for `name` and
+        /// `sig_bits`.
+        fn set_up_graphs_named(
+            &mut self,
+            name: &str,
+            n: usize,
+            max_shard: usize,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
+        ) -> (f64, bool) {
+            let num_shards = <Self as ShardEdge<[u64; 2], 3>>::num_shards(self);
+            // If we are sharding, set_up_shards_named has already made the
+            // choice: when using peeling, the number of shards is different
+            let use_aug = n <= Self::MAX_AUG_SIZE
+                && num_shards == 1 << Self::aug_high_bits(n)
+                && (num_shards > 1 || Self::use_aug(n, retry_prob, sig_bits));
+            if use_aug {
                 let l;
-                (self.log2_seg_size, l) =
-                    aug_fuse_params(max_shard, AUG_SUCCESS_PROB.powf(1.0 / num_shards as f64));
+                (self.log2_seg_size, l) = aug_fuse_params(max_shard, num_shards, retry_prob);
                 self.l = l.try_into().unwrap();
                 let num_vertices = <Self as ShardEdge<[u64; 2], 3>>::num_vertices(self);
                 check_total_vertices(name, num_vertices, num_shards);
                 return (num_vertices as f64 / max_shard.max(1) as f64, true);
             }
 
-            let c = Fuse3NoShards::c(max_shard);
-            self.log2_seg_size = Fuse3Shards::log2_seg_size(max_shard);
-            let num_vertices = num_vertices(
-                name,
-                c,
-                max_shard,
-                <Self as ShardEdge<[u64; 2], 3>>::Vertex::MAX as u128,
-            );
-            self.l = fuse_l(num_vertices, self.log2_seg_size).try_into().unwrap();
-            check_total_vertices(
-                name,
-                <Self as ShardEdge<[u64; 2], 3>>::num_vertices(self),
-                num_shards,
-            );
+            let graphs = FuseGraphs::new(n, num_shards, max_shard, sig_bits, MAX_U32_VERTICES);
+            let (params, c) = fuse_params(name, graphs, retry_prob, 0.0);
+            (self.log2_seg_size, self.l) = (params.log2_seg_size, params.l);
             (c, false)
         }
     }
@@ -1060,22 +1167,15 @@ mod fuse {
         type Vertex = u32;
 
         fn set_up_shards(&mut self, n: usize, eps: f64, retry_prob: f64) {
-            self.shard_bits_shift = 63
-                - if n <= Self::MAX_AUG_SIZE {
-                    Self::aug_high_bits(n)
-                } else {
-                    // Shards can't be smaller than MIN_FUSE_SHARD, and we
-                    // cannot use more than LOG2_MAX_SHARDS shard bits
-                    let max_high_bits = sharding_high_bits(n, eps)
-                        .min((n / Self::MIN_FUSE_SHARD).max(1).ilog2())
-                        .min(LOG2_MAX_SHARDS);
-                    Fuse3Shards::dup_edge_high_bits(n, retry_prob, Some(64), max_high_bits)
-                        .max(min_fuse_high_bits("FuseAug3Shards", n))
-                };
+            self.set_up_shards_named("FuseAug3Shards", n, eps, retry_prob, Some(64));
         }
 
-        fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool) {
-            self.set_up_graphs_named("FuseAug3Shards", n, max_shard)
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            self.set_up_graphs_named("FuseAug3Shards", n, max_shard, retry_prob, Some(64))
+        }
+
+        fn default_retry_prob(n: usize) -> f64 {
+            FuseAug3Shards::default_retry_prob(n)
         }
 
         fn full_sigs_name() -> Option<&'static str> {
@@ -1136,15 +1236,14 @@ mod fuse {
     /// medium key sets (up to 2³² vertices, that is, about 3.8 billion keys,
     /// due to `u32` vertices).
     ///
-    /// Moreover, for small key sets (up to 800,000 keys) we use the expansion
-    /// factor from Table 1 of “[Binary Fuse Filters: Fast and Smaller Than Xor
-    /// Filters]”. After that, we use an [experimentally derived smaller
-    /// factor] that is close to the real peelability threshold (*c* = 1.105).
-    /// Up to 100,000 keys, the number of segments is increased, if necessary,
-    /// so that the density of the segments containing the first vertex of
-    /// edges reaches an empirical peelability threshold: otherwise, the
-    /// rounding of the number of segments would make most construction
-    /// attempts fail at some sizes. The same holds for [`Fuse3Shards`].
+    /// The size and the number of segments, however, are not those of “[Binary
+    /// Fuse Filters: Fast and Smaller Than Xor Filters]”: they are chosen so
+    /// that the estimated probability that a construction attempt fails is at
+    /// most [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob), using the
+    /// same estimate as [`FuseAug3Shards`]. We use the smallest segments for
+    /// which there are at most 1.105 vertices per key, as smaller segments make
+    /// peeling faster; if this is impossible, as it happens up to a few million
+    /// keys, we minimize the number of vertices.
     ///
     /// We provide also an implementation for 128-bit signatures without these
     /// limitations, but we strongly suggest to use sharding as very large
@@ -1153,7 +1252,6 @@ mod fuse {
     ///
     /// [Binary Fuse Filters: Fast and Smaller Than Xor Filters]: https://doi.org/10.1145/3510449
     /// [fuse 3-hypergraphs]: https://doi.org/10.4230/LIPIcs.ESA.2019.38
-    /// [experimentally derived smaller factor]: Self::c
     #[derive(Debug, Clone, Copy, MemSize, MemDbg)]
     #[mem_size(flat)]
     #[cfg_attr(
@@ -1182,48 +1280,9 @@ mod fuse {
     }
 
     impl Fuse3NoShards {
-        /// Returns the expansion factor for fuse 3-hypergraphs.
-        ///
-        /// For small key sets (up to 800,000 keys) this function uses Table 1
-        /// of “[Binary Fuse Filters: Fast and Smaller Than Xor Filters]”. After
-        /// that, it uses an experimentally derived smaller factor that is close
-        /// to the real peelability threshold; in particular, after 20 million
-        /// keys it returns 1.105.
-        ///
-        /// [Binary Fuse Filters: Fast and Smaller Than Xor Filters]: https://doi.org/10.1145/3510449
-        pub fn c(n: usize) -> f64 {
-            if n <= 800_000 {
-                // From Table 1 (3-wise) of "Binary Fuse Filters: Fast and
-                // Smaller Than Xor Filters"
-                0.875
-                    + 0.25
-                        * (1.0_f64)
-                            .max((1e6_f64).ln() / ((n as f64).max(core::f64::consts::E)).ln())
-            } else if n <= 5_000_000 {
-                1.125
-            } else if n <= 10_000_000 {
-                // Beyond this point the formula above gives too large a value, losing space
-                1.12
-            } else if n <= 20_000_000 {
-                1.11
-            } else {
-                1.105
-            }
-        }
-
-        /// Returns the log₂ of segment size for fuse 3-hypergraphs.
-        ///
-        /// From “[Binary Fuse Filters: Fast and Smaller Than Xor Filters]”.
-        ///
-        /// [Binary Fuse Filters: Fast and Smaller Than Xor Filters]: https://doi.org/10.1145/3510449
-        pub fn log2_seg_size(n: usize) -> u32 {
-            let n = n.max(1) as f64;
-            (n.ln() / (3.33_f64).ln() + 2.25).floor() as u32
-        }
-
         fn edge_128(log2_seg_size: u32, l: u32, sig: [u64; 2]) -> [usize; 3] {
-            // This strategy will work up to about 10^15 keys (l is a u32
-            // and the segment-size clamp caps segments at 2^18 vertices)
+            // v1 and v2 are generated from 32 bits each, so segments can have
+            // at most 2^32 vertices
             let v0 = fixed_point_inv_128!(sig[0], (l as u64) << log2_seg_size);
             let segment_size = 1 << log2_seg_size;
             let segment_mask = segment_size - 1;
@@ -1235,61 +1294,48 @@ mod fuse {
             [v0, v1, v2]
         }
 
-        fn set_up_graphs(&mut self, n: usize, max_vertices: u128) -> (f64, bool) {
-            let c = Self::c(n);
-            // The minimization has only effect on very large inputs. By
-            // reducing the segment size, we increase locality. The speedup in
-            // the peeling phase for 2B keys is 1.5x. We cannot to the same in
-            // the sharded case because we would significantly increase the
-            // probability of duplicate edges.
-            self.log2_seg_size = Self::log2_seg_size(n).min(18);
-
-            let num_vertices = num_vertices("Fuse3NoShards", c, n, max_vertices);
-            // The adjustment applies only to small graphs, so the vertex
-            // count stays within bounds
-            self.l = fuse_l_peelable(
-                fuse_l(num_vertices, self.log2_seg_size),
-                n,
-                self.log2_seg_size,
-                1,
-            )
-            .try_into()
-            .unwrap();
-
-            (c, false) // false = no augmented peeling
-        }
-
-        fn set_up_corr_graphs(
+        /// Implements [`ShardEdge::set_up_graphs`]. The argument `sig_bits` is
+        /// the number of bits of signatures, or [`None`] if edges are generated
+        /// from full signatures, and `max_vertices` is the maximum number of
+        /// vertices.
+        fn set_up_graphs(
             &mut self,
-            _num_keys: usize,
-            _max_shard_keys: usize,
-            max_shard_edges: usize,
-            clump: f64,
-            num_failures: usize,
+            n: usize,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
             max_vertices: u128,
         ) -> (f64, bool) {
-            // The expansion factor of independent edges is a floor; the effect
-            // of correlation is accounted for by fuse_l_corr
-            let c = Self::c(max_shard_edges);
-            self.log2_seg_size = Self::log2_seg_size(max_shard_edges);
+            let graphs = FuseGraphs::new(n, 1, n, sig_bits, max_vertices);
+            let (params, c) = fuse_params("Fuse3NoShards", graphs, retry_prob, 0.0);
+            (self.log2_seg_size, self.l) = (params.log2_seg_size, params.l);
+            (c, false)
+        }
 
-            let num_vertices = num_vertices("Fuse3NoShards", c, max_shard_edges, max_vertices);
-            let l = fuse_l_corr(
-                fuse_l(num_vertices, self.log2_seg_size),
-                max_shard_edges,
-                self.log2_seg_size,
-                1,
+        /// Implements [`ShardEdge::set_up_corr_graphs`]; see
+        /// [`set_up_graphs`](Self::set_up_graphs) for the last two arguments.
+        #[allow(clippy::too_many_arguments)]
+        fn set_up_corr_graphs(
+            &mut self,
+            num_keys: usize,
+            num_edges: usize,
+            clump: f64,
+            num_failures: usize,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
+            max_vertices: u128,
+        ) -> (f64, bool) {
+            let graphs = FuseGraphs {
+                max_keys: num_keys,
                 clump,
-                num_failures,
+                ..FuseGraphs::new(num_edges, 1, num_edges, sig_bits, max_vertices)
+            };
+            let (params, c) = fuse_params(
+                "Fuse3NoShards",
+                graphs,
+                retry_prob,
+                0.01 * num_failures as f64,
             );
-            let num_vertices = (l + 2) << self.log2_seg_size;
-            assert!(
-                num_vertices <= max_vertices + 1,
-                "Fuse3NoShards does not support more than {} vertices, but you are requesting {num_vertices}",
-                max_vertices + 1
-            );
-            self.l = l.try_into().unwrap();
-
+            (self.log2_seg_size, self.l) = (params.log2_seg_size, params.l);
             (c, false)
         }
     }
@@ -1303,26 +1349,29 @@ mod fuse {
 
         fn set_up_shards(&mut self, _n: usize, _eps: f64, _retry_prob: f64) {}
 
-        fn set_up_graphs(&mut self, n: usize, _max_shard: usize) -> (f64, bool) {
-            Fuse3NoShards::set_up_graphs(self, n, Self::Vertex::MAX as u128)
+        fn set_up_graphs(&mut self, n: usize, _max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            let max_vertices = Self::Vertex::MAX as u128 + 1;
+            Fuse3NoShards::set_up_graphs(self, n, retry_prob, Some(64), max_vertices)
         }
 
         fn set_up_corr_graphs(
             &mut self,
-            num_keys: usize,
+            _num_keys: usize,
             max_shard_keys: usize,
             max_shard_edges: usize,
             clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
             Fuse3NoShards::set_up_corr_graphs(
                 self,
-                num_keys,
                 max_shard_keys,
                 max_shard_edges,
                 clump,
                 num_failures,
-                Self::Vertex::MAX as u128,
+                retry_prob,
+                Some(64),
+                Self::Vertex::MAX as u128 + 1,
             )
         }
 
@@ -1380,26 +1429,29 @@ mod fuse {
 
         fn set_up_shards(&mut self, _n: usize, _eps: f64, _retry_prob: f64) {}
 
-        fn set_up_graphs(&mut self, n: usize, _max_shard: usize) -> (f64, bool) {
-            Fuse3NoShards::set_up_graphs(self, n, Self::Vertex::MAX as u128)
+        fn set_up_graphs(&mut self, n: usize, _max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            let max_vertices = Self::Vertex::MAX as u128 + 1;
+            Fuse3NoShards::set_up_graphs(self, n, retry_prob, None, max_vertices)
         }
 
         fn set_up_corr_graphs(
             &mut self,
-            num_keys: usize,
+            _num_keys: usize,
             max_shard_keys: usize,
             max_shard_edges: usize,
             clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
             Fuse3NoShards::set_up_corr_graphs(
                 self,
-                num_keys,
                 max_shard_keys,
                 max_shard_edges,
                 clump,
                 num_failures,
-                Self::Vertex::MAX as u128,
+                retry_prob,
+                None,
+                Self::Vertex::MAX as u128 + 1,
             )
         }
 
@@ -1508,209 +1560,55 @@ mod fuse {
             )
         }
 
-        /// Sets up the graphs as in [`ShardEdge::set_up_graphs`], using
-        /// `name` in panic messages.
-        fn set_up_graphs_named(&mut self, name: &str, max_shard: usize) -> (f64, bool) {
-            let c = Fuse3NoShards::c(max_shard);
-            self.log2_seg_size = Self::log2_seg_size(max_shard);
-
-            let num_vertices = num_vertices(
-                name,
-                c,
-                max_shard,
-                <Self as ShardEdge<[u64; 2], 3>>::Vertex::MAX as u128,
-            );
-            let num_shards = <Self as ShardEdge<[u64; 2], 3>>::num_shards(self);
-            self.l = fuse_l_peelable(
-                fuse_l(num_vertices, self.log2_seg_size),
-                max_shard,
-                self.log2_seg_size,
-                num_shards,
-            )
-            .try_into()
-            .unwrap();
-            check_total_vertices(
-                name,
-                <Self as ShardEdge<[u64; 2], 3>>::num_vertices(self),
-                num_shards,
-            );
-            (c, false) // false = no augmented peeling
-        }
-
-        /// Sets up the graphs as in [`ShardEdge::set_up_corr_graphs`], using
-        /// `name` in panic messages.
-        fn set_up_corr_graphs_named(
+        /// Implements [`ShardEdge::set_up_graphs`] for this structure and for
+        /// [`Fuse3FullSigs`]; `name` is used in panic messages, and `sig_bits`
+        /// is the number of bits of local signatures, or [`None`] if they are
+        /// full signatures.
+        fn set_up_graphs_named(
             &mut self,
             name: &str,
-            max_shard_edges: usize,
-            clump: f64,
-            num_failures: usize,
+            n: usize,
+            max_shard: usize,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
         ) -> (f64, bool) {
-            // The expansion factor of independent edges is a floor; the effect
-            // of correlation is accounted for by fuse_l_corr
-            let c = Fuse3NoShards::c(max_shard_edges);
-            self.log2_seg_size = Self::log2_seg_size(max_shard_edges);
-
-            let num_vertices = num_vertices(
-                name,
-                c,
-                max_shard_edges,
-                <Self as ShardEdge<[u64; 2], 3>>::Vertex::MAX as u128,
-            );
             let num_shards = <Self as ShardEdge<[u64; 2], 3>>::num_shards(self);
-            self.l = fuse_l_corr(
-                fuse_l(num_vertices, self.log2_seg_size),
-                max_shard_edges,
-                self.log2_seg_size,
-                num_shards,
-                clump,
-                num_failures,
-            )
-            .try_into()
-            .unwrap();
-            check_total_vertices(
-                name,
-                <Self as ShardEdge<[u64; 2], 3>>::num_vertices(self),
-                num_shards,
-            );
+            let graphs = FuseGraphs::new(n, num_shards, max_shard, sig_bits, MAX_U32_VERTICES);
+            let (params, c) = fuse_params(name, graphs, retry_prob, 0.0);
+            (self.log2_seg_size, self.l) = (params.log2_seg_size, params.l);
             (c, false)
         }
 
-        /// Minimum shard size. Shards are never smaller than this to keep
-        /// the expansion factor near its asymptotic optimum.
-        const MIN_SHARD: usize = 10_000_000;
-        /// Threshold above which the ε-cost sharding segment size formula
-        /// is used instead of the standard fuse formula.
-        ///
-        /// This switch is necessary because the standard fuse formula provides
-        /// smaller segments which measurably reduce construction time and query
-        /// time. However, at large sizes the segments are too small to keep the
-        /// probability of duplicate edges low.
-        const LARGE_SEGMENT_THRESHOLD: usize = 20_000_000;
-
-        /// The multiplicative constant α of the estimate α ln *n* ln ln *n* + β
-        /// of the log₂ of segment size used by
-        /// [`log2_large_seg_size`](Self::log2_large_seg_size).
-        pub const A: f64 = 0.41;
-        /// The additive constant β of the estimate α ln *n* ln ln *n* + β of
-        /// the log₂ of segment size used by
-        /// [`log2_large_seg_size`](Self::log2_large_seg_size).
-        pub const B: f64 = -3.0;
-
-        /// Returns the log₂ of segment size for fuse 3-hypergraphs for large
-        /// shards.
-        ///
-        /// This formula grows asymptotically faster than
-        /// [`Fuse3NoShards::log2_seg_size`], reducing the possibility of
-        /// duplicate edges for large key sets.
-        ///
-        /// From “[ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to
-        /// Trillions of Keys]”.
-        ///
-        /// [ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to Trillions of Keys]: https://arxiv.org/abs/2503.18397
-        pub fn log2_large_seg_size(n: usize) -> u32 {
-            let n = n.max(1) as f64;
-            (Self::A * n.ln() * n.ln().max(1.).ln() + Self::B).floor() as u32
-        }
-
-        /// Returns the log₂ of segment size that makes the graphs peelable with
-        /// high probability, keeping segments as large as possible to reduce
-        /// the probability of duplicate edges.
-        ///
-        /// This function returns [`Fuse3NoShards::log2_seg_size`] up to
-        /// 2 · 10⁷, and [`Fuse3Shards::log2_large_seg_size`] for larger values.
-        pub fn log2_seg_size(n: usize) -> u32 {
-            if n <= Self::LARGE_SEGMENT_THRESHOLD {
-                Fuse3NoShards::log2_seg_size(n)
-            } else {
-                Self::log2_large_seg_size(n)
-            }
-        }
-
-        /// The maximum probability of a construction retry caused by
-        /// duplicate edges.
-        ///
-        /// Two distinct local signatures can generate the same edge, which
-        /// makes a shard unsolvable; in that case the construction retries with
-        /// a new seed. Sharding is limited so that the probability of this
-        /// event stays below this bound.
-        ///
-        /// This is the default value of the bound; it can be changed using
-        /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob).
-        pub const DUP_EDGE_RETRY_PROB: f64 = 0.05;
-
-        /// Returns the probability that a construction of `n` keys divided
-        /// into `2^log2_num_shards` shards must be retried because two
-        /// distinct local signatures generate the same edge.
-        ///
-        /// A fuse graph with 𝓁 first segments of size *s* has 𝓁s³ distinct
-        /// edges. If `local_sig_bits` is `Some(t)`, edges are a
-        /// deterministic image of *t*-bit local signatures in which every
-        /// edge has *q* or *q* + 1 preimages, where *q* = ⌊2ᵗ/𝓁s³⌋, so the
-        /// collision probability of a pair of distinct signatures is exactly
-        /// *q*(2ᵗ⁺¹ − (*q* + 1)𝓁s³)/(2ᵗ(2ᵗ − 1)): this is the minimum over
-        /// all maps to 𝓁s³ edges, and it is at least 1/𝓁s³ − 2⁻ᵗ. In
-        /// particular, when 𝓁s³ ≥ 2ᵗ the map from local signatures to edges
-        /// is injective and duplicate edges are impossible. If
-        /// `local_sig_bits` is `None` (full signatures), the uniform estimate
-        /// 1/𝓁s³ is used.
-        ///
-        /// From “[ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to
-        /// Trillions of Keys]”.
-        ///
-        /// [ε–Cost Sharding: Scaling Hypergraph–Based Data Structures to Trillions of Keys]: https://arxiv.org/abs/2503.18397
-        pub fn dup_edge_retry_prob(
-            n: usize,
-            log2_num_shards: u32,
-            local_sig_bits: Option<u32>,
-        ) -> f64 {
-            // Average shard size; the maximum shard is larger by a factor
-            // 1 + ε at most, which is irrelevant at this level of
-            // precision.
-            let m = (n >> log2_num_shards).max(1);
-            let c = Fuse3NoShards::c(m);
-            let log2_seg_size = Self::log2_seg_size(m);
-            let l = fuse_l((c * m as f64).ceil() as u128, log2_seg_size);
-            // 𝓁s³, saturated, as on huge shards it might not fit a u128
-            let shift = 3 * log2_seg_size;
-            let num_edges = if shift < 128 && l.leading_zeros() >= shift {
-                l << shift
-            } else {
-                u128::MAX
+        /// Implements [`ShardEdge::set_up_corr_graphs`] for this structure and
+        /// for [`Fuse3FullSigs`]; see
+        /// [`set_up_graphs_named`](Self::set_up_graphs_named) for `name` and
+        /// `sig_bits`.
+        #[allow(clippy::too_many_arguments)]
+        fn set_up_corr_graphs_named(
+            &mut self,
+            name: &str,
+            max_shard_keys: usize,
+            max_shard_edges: usize,
+            clump: f64,
+            num_failures: usize,
+            retry_prob: f64,
+            sig_bits: Option<u32>,
+        ) -> (f64, bool) {
+            let num_shards = <Self as ShardEdge<[u64; 2], 3>>::num_shards(self);
+            let graphs = FuseGraphs {
+                max_keys: max_shard_keys,
+                clump,
+                ..FuseGraphs::new(
+                    max_shard_edges * num_shards,
+                    num_shards,
+                    max_shard_edges,
+                    sig_bits,
+                    MAX_U32_VERTICES,
+                )
             };
-            let pair_prob = match local_sig_bits {
-                Some(t) => {
-                    // Every edge has q or q + 1 preimages, so the number of
-                    // ordered pairs of distinct colliding signatures is
-                    // q(2N − (q + 1)𝓁s³), where N = 2ᵗ and q = ⌊N/𝓁s³⌋ (the
-                    // subtraction saturates only when q is zero)
-                    let num_sigs = 1_u128 << t;
-                    let q = num_sigs / num_edges;
-                    let colliding_pairs =
-                        q as f64 * (2 * num_sigs).saturating_sub((q + 1) * num_edges) as f64;
-                    colliding_pairs / (num_sigs as f64 * (num_sigs - 1) as f64)
-                }
-                None => 1.0 / num_edges as f64,
-            };
-            let m = m as f64;
-            let expected_dups = (log2_num_shards as f64).exp2() * (m * m / 2.0) * pair_prob;
-            -f64::exp_m1(-expected_dups)
-        }
-
-        /// Returns the maximum number of high bits for sharding `n` keys,
-        /// starting the search at `max_high_bits`, so that the probability
-        /// of a retry caused by a duplicate edge
-        /// ([`Self::dup_edge_retry_prob`]) is at most `eta`.
-        fn dup_edge_high_bits(
-            n: usize,
-            eta: f64,
-            local_sig_bits: Option<u32>,
-            max_high_bits: u32,
-        ) -> u32 {
-            (0..=max_high_bits)
-                .rev()
-                .find(|&h| Self::dup_edge_retry_prob(n, h, local_sig_bits) <= eta)
-                .unwrap_or(0)
+            let (params, c) = fuse_params(name, graphs, retry_prob, 0.01 * num_failures as f64);
+            (self.log2_seg_size, self.l) = (params.log2_seg_size, params.l);
+            (c, false)
         }
     }
 
@@ -1722,21 +1620,12 @@ mod fuse {
         type Vertex = u32;
 
         fn set_up_shards(&mut self, n: usize, eps: f64, retry_prob: f64) {
-            self.shard_bits_shift = 63
-                - if n <= Self::MIN_SHARD {
-                    // No sharding below the minimum shard size.
-                    0
-                } else {
-                    let max_high_bits = sharding_high_bits(n, eps)
-                        .min((n / Self::MIN_SHARD).max(1).ilog2())
-                        .min(LOG2_MAX_SHARDS);
-                    Self::dup_edge_high_bits(n, retry_prob, Some(64), max_high_bits)
-                        .max(min_fuse_high_bits("Fuse3Shards", n))
-                };
+            self.shard_bits_shift =
+                63 - fuse_high_bits("Fuse3Shards", n, eps, retry_prob, Some(64));
         }
 
-        fn set_up_graphs(&mut self, _n: usize, max_shard: usize) -> (f64, bool) {
-            self.set_up_graphs_named("Fuse3Shards", max_shard)
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            self.set_up_graphs_named("Fuse3Shards", n, max_shard, retry_prob, Some(64))
         }
 
         fn full_sigs_name() -> Option<&'static str> {
@@ -1746,12 +1635,21 @@ mod fuse {
         fn set_up_corr_graphs(
             &mut self,
             _num_keys: usize,
-            _max_shard_keys: usize,
+            max_shard_keys: usize,
             max_shard_edges: usize,
             clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
-            self.set_up_corr_graphs_named("Fuse3Shards", max_shard_edges, clump, num_failures)
+            self.set_up_corr_graphs_named(
+                "Fuse3Shards",
+                max_shard_keys,
+                max_shard_edges,
+                clump,
+                num_failures,
+                retry_prob,
+                Some(64),
+            )
         }
 
         #[inline(always)]
@@ -1813,11 +1711,7 @@ mod fuse {
     /// almost double memory. The rest of the logic is identical, with one
     /// exception: since local signatures have 128 bits, the map from local
     /// signatures to edges never becomes injective, so, contrarily to
-    /// [`FuseAug3Shards`], duplicate edges are possible at every scale.
-    /// Sharding is limited so that the probability of a construction retry
-    /// caused by a duplicate edge is at most
-    /// [`Fuse3Shards::DUP_EDGE_RETRY_PROB`] (or the bound set with
-    /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob)). As a
+    /// [`FuseAug3Shards`], duplicate edges are possible at every scale. As a
     /// consequence, this structure sometimes shards less than
     /// [`FuseAug3Shards`].
     ///
@@ -1879,26 +1773,17 @@ mod fuse {
         type Vertex = u32;
 
         fn set_up_shards(&mut self, n: usize, eps: f64, retry_prob: f64) {
-            // Same logic as FuseAug3Shards, except that full local
-            // signatures never enter the injective regime, so the uniform
-            // duplicate-edge estimate applies at every scale.
-            self.0.shard_bits_shift = 63
-                - if n <= FuseAug3Shards::MAX_AUG_SIZE {
-                    FuseAug3Shards::aug_high_bits(n)
-                } else {
-                    let max_high_bits = sharding_high_bits(n, eps)
-                        .min((n / FuseAug3Shards::MIN_FUSE_SHARD).max(1).ilog2())
-                        .min(LOG2_MAX_SHARDS);
-                    // With full signatures the duplicate-edge bound limits
-                    // sharding at every scale, so on huge key sets it is the
-                    // vertex bound that determines the number of shards
-                    Fuse3Shards::dup_edge_high_bits(n, retry_prob, None, max_high_bits)
-                        .max(min_fuse_high_bits("FuseAug3FullSigs", n))
-                };
+            self.0
+                .set_up_shards_named("FuseAug3FullSigs", n, eps, retry_prob, None);
         }
 
-        fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool) {
-            self.0.set_up_graphs_named("FuseAug3FullSigs", n, max_shard)
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            self.0
+                .set_up_graphs_named("FuseAug3FullSigs", n, max_shard, retry_prob, None)
+        }
+
+        fn default_retry_prob(n: usize) -> f64 {
+            FuseAug3Shards::default_retry_prob(n)
         }
 
         #[inline(always)]
@@ -1973,12 +1858,8 @@ mod fuse {
     /// the probability of a duplicate local signature negligible.
     ///
     /// As in the case of [`FuseAug3FullSigs`], construction is slower and uses
-    /// almost double memory, duplicate edges are possible at every
-    /// scale, and sharding is limited so that the probability of a
-    /// construction retry caused by a duplicate edge is at most
-    /// [`Fuse3Shards::DUP_EDGE_RETRY_PROB`] (or the bound set with
-    /// [`VBuilder::retry_prob`](crate::func::VBuilder::retry_prob)). As a
-    /// consequence, this structure sometimes shards less than
+    /// almost double memory, and duplicate edges are possible at every scale.
+    /// As a consequence, this structure sometimes shards less than
     /// [`Fuse3Shards`].
     ///
     /// [ε-cost sharded]: https://arxiv.org/abs/2503.18397
@@ -2011,36 +1892,33 @@ mod fuse {
         type Vertex = u32;
 
         fn set_up_shards(&mut self, n: usize, eps: f64, retry_prob: f64) {
-            // Same logic as Fuse3Shards, except that full local signatures
-            // never enter the injective regime, so the uniform
-            // duplicate-edge estimate applies at every scale.
-            self.0.shard_bits_shift = 63
-                - if n <= Fuse3Shards::MIN_SHARD {
-                    // No sharding below the minimum shard size.
-                    0
-                } else {
-                    let max_high_bits = sharding_high_bits(n, eps)
-                        .min((n / Fuse3Shards::MIN_SHARD).max(1).ilog2())
-                        .min(LOG2_MAX_SHARDS);
-                    Fuse3Shards::dup_edge_high_bits(n, retry_prob, None, max_high_bits)
-                        .max(min_fuse_high_bits("Fuse3FullSigs", n))
-                };
+            self.0.shard_bits_shift =
+                63 - fuse_high_bits("Fuse3FullSigs", n, eps, retry_prob, None);
         }
 
-        fn set_up_graphs(&mut self, _n: usize, max_shard: usize) -> (f64, bool) {
-            self.0.set_up_graphs_named("Fuse3FullSigs", max_shard)
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
+            self.0
+                .set_up_graphs_named("Fuse3FullSigs", n, max_shard, retry_prob, None)
         }
 
         fn set_up_corr_graphs(
             &mut self,
             _num_keys: usize,
-            _max_shard_keys: usize,
+            max_shard_keys: usize,
             max_shard_edges: usize,
             clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
-            self.0
-                .set_up_corr_graphs_named("Fuse3FullSigs", max_shard_edges, clump, num_failures)
+            self.0.set_up_corr_graphs_named(
+                "Fuse3FullSigs",
+                max_shard_keys,
+                max_shard_edges,
+                clump,
+                num_failures,
+                retry_prob,
+                None,
+            )
         }
 
         #[inline(always)]
@@ -2179,11 +2057,15 @@ mod fuse {
             *self = Self::from_aug(aug);
         }
 
-        fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool) {
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
             let mut aug = self.aug();
-            let result = aug.set_up_graphs(n, max_shard);
+            let result = aug.set_up_graphs(n, max_shard, retry_prob);
             *self = Self::from_aug(aug);
             result
+        }
+
+        fn default_retry_prob(n: usize) -> f64 {
+            FuseAug3Shards::default_retry_prob(n)
         }
 
         fn full_sigs_name() -> Option<&'static str> {
@@ -2287,11 +2169,15 @@ mod fuse {
             *self = Self::from_aug(aug);
         }
 
-        fn set_up_graphs(&mut self, n: usize, max_shard: usize) -> (f64, bool) {
+        fn set_up_graphs(&mut self, n: usize, max_shard: usize, retry_prob: f64) -> (f64, bool) {
             let mut aug = self.aug();
-            let result = aug.set_up_graphs(n, max_shard);
+            let result = aug.set_up_graphs(n, max_shard, retry_prob);
             *self = Self::from_aug(aug);
             result
+        }
+
+        fn default_retry_prob(n: usize) -> f64 {
+            FuseAug3Shards::default_retry_prob(n)
         }
 
         #[inline(always)]
@@ -2341,8 +2227,11 @@ mod fuse {
 
     #[cfg(all(test, target_pointer_width = "64"))]
     mod tests {
-        use super::super::{AUG_SUCCESS_PROB, ShardEdge, aug_rank_threshold, aug_success_prob};
-        use super::{Fuse3NoShards, Fuse3Shards, FuseAug3FullSigs, FuseAug3Shards};
+        use super::super::{
+            AUG_MAX_REMOVED, DEFAULT_RETRY_PROB, ShardEdge, aug_rank_threshold, aug_removed_frac,
+            aug_success_prob, max_shard_bound, sharding_high_bits,
+        };
+        use super::{Fuse3FullSigs, Fuse3NoShards, Fuse3Shards, FuseAug3FullSigs, FuseAug3Shards};
 
         #[test]
         fn test_deprecated_types_are_equivalent() {
@@ -2350,19 +2239,25 @@ mod fuse {
             for n in [10, 1000, 300_000, 3_000_000, 30_000_000, 3_000_000_000] {
                 let mut a = FuseAug3Shards::default();
                 let mut b = FuseLge3Shards::default();
-                a.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                b.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
+                a.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
+                b.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
                 let max_shard = n.div_ceil(a.num_shards());
-                assert_eq!(a.set_up_graphs(n, max_shard), b.set_up_graphs(n, max_shard));
+                assert_eq!(
+                    a.set_up_graphs(n, max_shard, DEFAULT_RETRY_PROB),
+                    b.set_up_graphs(n, max_shard, DEFAULT_RETRY_PROB)
+                );
                 assert_eq!(a.num_vertices(), b.num_vertices());
                 assert_eq!(a.num_sort_keys(), b.num_sort_keys());
                 assert_eq!(a.to_string(), b.to_string());
                 let mut c = FuseAug3FullSigs::default();
                 let mut d = FuseLge3FullSigs::default();
-                c.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                d.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
+                c.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
+                d.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
                 let max_shard = n.div_ceil(c.num_shards());
-                assert_eq!(c.set_up_graphs(n, max_shard), d.set_up_graphs(n, max_shard));
+                assert_eq!(
+                    c.set_up_graphs(n, max_shard, DEFAULT_RETRY_PROB),
+                    d.set_up_graphs(n, max_shard, DEFAULT_RETRY_PROB)
+                );
                 let mut x = n as u64;
                 for _ in 0..1000 {
                     x = x.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
@@ -2381,15 +2276,15 @@ mod fuse {
         fn test_sort_key_is_first_segment() {
             // Sorting signatures improves locality only if the sort key is the
             // segment of the first vertex
-            use super::{Fuse3FullSigs, FuseLge3FullSigs, FuseLge3Shards};
+            use super::{FuseLge3FullSigs, FuseLge3Shards};
             use crate::utils::Sig;
             use rand::rngs::SmallRng;
             use rand::{RngExt, SeedableRng};
 
             fn check<S: Sig, E: ShardEdge<S, 3>>(n: usize, mut sig: impl FnMut() -> S) {
                 let mut se = E::default();
-                se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                se.set_up_graphs(n, n.div_ceil(se.num_shards()));
+                se.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
+                se.set_up_graphs(n, n.div_ceil(se.num_shards()), DEFAULT_RETRY_PROB);
                 let seg_size = se.num_vertices() / (se.num_sort_keys() + 2);
                 for _ in 0..1000 {
                     let sig = sig();
@@ -2463,112 +2358,210 @@ mod fuse {
         fn test_aug_sizing() {
             // The augmented-peeling regime uses up to 8 shards of at least
             // 200000 keys, or 16 shards of at least 400000 keys, sized so
-            // that an attempt succeeds with probability at least
-            // AUG_SUCCESS_PROB, with a reasonable expansion factor
-            let mut n = 1_usize;
-            while n <= FuseAug3Shards::MAX_AUG_SIZE {
-                let mut se = FuseAug3Shards::default();
-                se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                let num_shards = se.num_shards();
-                assert!(num_shards <= 16, "n = {n}");
-                assert!(num_shards == 1 || n / num_shards >= 200_000, "n = {n}");
-                assert!(num_shards < 16 || n / num_shards >= 400_000, "n = {n}");
-                let max_shard = n.div_ceil(num_shards);
-                let (c, aug) = se.set_up_graphs(n, max_shard);
-                assert!(aug, "n = {n}");
-                let p = aug_success_prob(max_shard, se.l as u128, se.log2_seg_size);
-                assert!(
-                    p.powi(num_shards as i32) >= AUG_SUCCESS_PROB - 1e-9,
-                    "n = {n}"
-                );
-                if n >= 30_000 {
-                    assert!(c < 1.12, "n = {n}, c = {c}");
-                } else if n >= 1000 {
-                    assert!(c < 1.25, "n = {n}, c = {c}");
+            // that an attempt fails with probability at most retry_prob, with a
+            // reasonable expansion factor
+            let default = FuseAug3Shards::DEFAULT_AUG_RETRY_PROB;
+            let mut num_peeled = 0;
+            for retry_prob in [0.001, 0.01, 0.05, default, 0.5] {
+                let mut n = 1_usize;
+                while n <= FuseAug3Shards::MAX_AUG_SIZE {
+                    let mut se = FuseAug3Shards::default();
+                    se.set_up_shards(n, 0.001, retry_prob);
+                    let num_shards = se.num_shards();
+                    assert!(num_shards <= 16, "n = {n}");
+                    assert!(num_shards == 1 || n / num_shards >= 200_000, "n = {n}");
+                    assert!(num_shards < 16 || n / num_shards >= 400_000, "n = {n}");
+                    let max_shard = n.div_ceil(num_shards);
+                    let (c, aug) = se.set_up_graphs(n, max_shard, retry_prob);
+                    if !aug {
+                        // Augmented peeling would need too much space
+                        num_peeled += 1;
+                        assert!(n < 100 || retry_prob < DEFAULT_RETRY_PROB, "n = {n}");
+                        assert!(num_shards <= 2, "n = {n}");
+                        assert!(n < 1_000_000 || c < 1.2, "n = {n}, c = {c}");
+                        n = n * 21 / 20 + 1;
+                        continue;
+                    }
+                    let removed =
+                        max_shard as f64 * aug_removed_frac(se.l as u128, se.log2_seg_size);
+                    assert!(removed <= AUG_MAX_REMOVED, "n = {n}, removed = {removed}");
+                    let p = aug_success_prob(max_shard, se.l as u128, se.log2_seg_size);
+                    // On tiny sets a small probability might not be attainable
+                    assert!(
+                        n < 100 && retry_prob < default
+                            || 1.0 - p.powi(num_shards as i32) <= retry_prob + 1e-9,
+                        "n = {n}, retry_prob = {retry_prob}"
+                    );
+                    if retry_prob == default {
+                        if n >= 30_000 {
+                            assert!(c < 1.12, "n = {n}, c = {c}");
+                        } else if n >= 1000 {
+                            assert!(c < 1.25, "n = {n}, c = {c}");
+                        }
+                    }
+                    if n >= 1_000_000 {
+                        let max_c = if retry_prob >= 0.01 { 1.19 } else { 1.25 };
+                        assert!(c < max_c, "n = {n}, retry_prob = {retry_prob}, c = {c}");
+                    }
+                    // The 128-bit variant shards in the same way
+                    let mut se = FuseAug3FullSigs::default();
+                    se.set_up_shards(n, 0.001, retry_prob);
+                    assert_eq!(se.num_shards(), num_shards, "n = {n}");
+                    n = n * 21 / 20 + 1;
                 }
-                // The 128-bit variant shards in the same way
-                let mut se = FuseAug3FullSigs::default();
-                se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                assert_eq!(se.num_shards(), num_shards, "n = {n}");
-                n = n * 3 / 2 + 1;
             }
+            assert_ne!(num_peeled, 0);
             // Above the regime we switch to peeling
+            let n = FuseAug3Shards::MAX_AUG_SIZE;
+            assert_eq!(FuseAug3Shards::default_retry_prob(n), default);
+            let n = n + 1;
+            assert_eq!(FuseAug3Shards::default_retry_prob(n), DEFAULT_RETRY_PROB);
             let mut se = FuseAug3Shards::default();
-            let n = FuseAug3Shards::MAX_AUG_SIZE + 1;
-            se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-            let (_, aug) = se.set_up_graphs(n, n.div_ceil(se.num_shards()));
+            se.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
+            let (_, aug) = se.set_up_graphs(n, n.div_ceil(se.num_shards()), DEFAULT_RETRY_PROB);
             assert!(!aug);
         }
 
         #[test]
-        fn test_dup_edge_retry_prob() {
-            // Configurations from the benchmarks of the ε-cost sharding
-            // paper. Shards of ≈10⁸ keys or more are in the injective
-            // regime: duplicate edges are impossible.
-            assert_eq!(
-                Fuse3Shards::dup_edge_retry_prob(10_usize.pow(11), 9, Some(64)),
-                0.0
-            );
-            assert_eq!(
-                Fuse3Shards::dup_edge_retry_prob(10_usize.pow(12), 13, Some(64)),
-                0.0
-            );
-            // 10¹⁰ keys in 2⁷ shards of ≈7.8 × 10⁷ keys are below the
-            // injective regime; the retry probability is ≈4.4%.
-            let p = Fuse3Shards::dup_edge_retry_prob(10_usize.pow(10), 7, Some(64));
-            assert!(p > 0.03 && p < 0.05, "{p}");
-            // For reference, the model matches measurements: 800000 keys
-            // in 16 shards with segments of size 2⁹ (the configuration used
-            // before augmented peeling) fail with probability
-            // ≈74% (73% measured over 37 attempts), although with such small
-            // shards the segment-size estimate of the model differs, so the
-            // model is only accurate in order of magnitude there.
-            //
-            // Full signatures (None) never enter the injective regime, so
-            // even at 10¹² keys heavy sharding keeps a high retry
-            // probability.
-            assert!(Fuse3Shards::dup_edge_retry_prob(10_usize.pow(12), 13, None) > 0.5);
-        }
-
-        #[test]
-        fn test_shard_bounds_match_retry_budget() {
-            // The chosen sharding always respects the retry budget (in the
-            // augmented-peeling regime, up to 2 · 10⁷ keys, duplicate edges
-            // are instead accounted for by the sizing of the graphs).
-            let mut se = FuseAug3Shards::default();
-            for lg_n in [25, 27, 30, 33, 36, 40] {
-                se.set_up_shards(1 << lg_n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                let h = se.shard_high_bits();
-                assert!(
-                    Fuse3Shards::dup_edge_retry_prob(1 << lg_n, h, Some(64))
-                        <= Fuse3Shards::DUP_EDGE_RETRY_PROB,
-                    "lg n = {lg_n}, h = {h}"
-                );
+        fn test_aug_retry_prob_is_not_attainable() {
+            // Values that cannot be attained must not cause an infinite loop
+            for n in [0, 1, 2, 3, 10, 100, 1000] {
+                let mut se = FuseAug3Shards::default();
+                se.set_up_shards(n, 0.001, f64::MIN_POSITIVE);
+                se.set_up_graphs(n, n, f64::MIN_POSITIVE);
+                assert!(se.num_vertices() >= n);
             }
         }
 
         #[test]
-        fn test_shards_match_paper_configs() {
-            // The corrected bound reproduces the sharding of the paper's
-            // benchmarks at 10¹⁰ and 10¹¹ keys, and improves it at 10¹²
-            // (8192 shards, all in the injective regime).
-            let mut se = FuseAug3Shards::default();
-            for (n, expected_h) in [
-                (10_usize.pow(10), 7),
-                (10_usize.pow(11), 9),
-                (10_usize.pow(12), 13),
+        fn test_max_shard_bound() {
+            // The bound is the inverse of that of sharding_high_bits
+            for lg_n in 20..45 {
+                let n = 1_usize << lg_n;
+                for eps in [0.0001, 0.001, 0.01, 0.1] {
+                    let high_bits = sharding_high_bits(n, eps);
+                    let avg = |h: u32| n as f64 / (h as f64).exp2();
+                    let bound = |h: u32| (1.0 + eps) * avg(h) + 1.0;
+                    assert!(max_shard_bound(n, high_bits) as f64 <= bound(high_bits));
+                    let next = high_bits + 1;
+                    assert!(max_shard_bound(n, next) as f64 >= bound(next) - 2.0);
+                }
+            }
+        }
+
+        #[test]
+        fn test_no_shards_small() {
+            // Tiny sets must have graphs, too
+            for n in 0..1000 {
+                for retry_prob in [1E-10, 0.05, 1.0] {
+                    let mut se = Fuse3NoShards::default();
+                    let (c, aug) =
+                        ShardEdge::<[u64; 1], 3>::set_up_graphs(&mut se, n, n, retry_prob);
+                    assert!(!aug);
+                    let num_vertices = ShardEdge::<[u64; 1], 3>::num_vertices(&se);
+                    assert!(num_vertices >= n.max(3), "n = {n}");
+                    assert!(c > 1.0 && c.is_finite(), "n = {n}");
+                }
+            }
+        }
+
+        /// Returns the log₂ of the number of shards, the log₂ of the segment
+        /// size, the number of segments, and the number of vertices per key.
+        fn layout<E: ShardEdge<[u64; 2], 3>>(n: usize, retry_prob: f64) -> (u32, u32, usize, f64) {
+            let mut se = E::default();
+            se.set_up_shards(n, 0.001, retry_prob);
+            let max_shard = n.div_ceil(se.num_shards());
+            se.set_up_graphs(n, max_shard, retry_prob);
+            let l = se.num_sort_keys();
+            let num_vertices = se.num_vertices();
+            (
+                se.shard_high_bits(),
+                (num_vertices / (l + 2)).ilog2(),
+                l,
+                num_vertices as f64 * se.num_shards() as f64 / n as f64,
+            )
+        }
+
+        #[test]
+        fn test_layouts() {
+            // The layouts of the benchmarks of the ε-cost sharding paper
+            for (n, expected) in [
+                (1 << 25, (1, 15, 565)),
+                (1 << 27, (3, 16, 282)),
+                (1 << 30, (5, 17, 281)),
+                (1 << 33, (7, 18, 281)),
+                (10_usize.pow(10), (7, 18, 327)),
+                (10_usize.pow(11), (10, 19, 204)),
+                (10_usize.pow(12), (13, 19, 255)),
             ] {
-                se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-                assert_eq!(se.shard_high_bits(), expected_h, "n = {n}");
+                let (high_bits, log2_seg_size, l, _) = layout::<Fuse3Shards>(n, 0.05);
+                assert_eq!((high_bits, log2_seg_size, l), expected, "n = {n}");
+                // Above 2 · 10⁷ keys the two logics are the same
+                let (high_bits, log2_seg_size, l, _) = layout::<FuseAug3Shards>(n, 0.05);
+                assert_eq!((high_bits, log2_seg_size, l), expected, "n = {n}");
             }
-            // Full signatures shard less: no injective regime.
-            let mut se = FuseAug3FullSigs::default();
-            se.set_up_shards(10_usize.pow(12), 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
-            assert!(se.shard_high_bits() < 13);
-            assert!(
-                Fuse3Shards::dup_edge_retry_prob(10_usize.pow(12), se.shard_high_bits(), None)
-                    <= Fuse3Shards::DUP_EDGE_RETRY_PROB
-            );
+            // Full signatures shard less, as there can be duplicate edges
+            for (n, expected) in [
+                (10_usize.pow(11), (9, 20, 204)),
+                (10_usize.pow(12), (10, 22, 254)),
+            ] {
+                let (high_bits, log2_seg_size, l, _) = layout::<Fuse3FullSigs>(n, 0.05);
+                assert_eq!((high_bits, log2_seg_size, l), expected, "n = {n}");
+                let (high_bits, log2_seg_size, l, _) = layout::<FuseAug3FullSigs>(n, 0.05);
+                assert_eq!((high_bits, log2_seg_size, l), expected, "n = {n}");
+            }
+        }
+
+        #[test]
+        fn test_space_of_large_sets() {
+            // Above 2 · 10⁷ keys all logics use at most 1.1125 vertices per
+            // key, and a larger retry probability does not reduce sharding
+            let mut n = 20_000_001;
+            while n < 1 << 43 {
+                let mut prev = 0;
+                for retry_prob in [0.01, 0.05, 0.3] {
+                    let (high_bits, _, _, c) = layout::<FuseAug3Shards>(n, retry_prob);
+                    assert!(c <= 1.1126, "n = {n}, retry_prob = {retry_prob}, c = {c}");
+                    assert!(high_bits >= prev, "n = {n}, retry_prob = {retry_prob}");
+                    prev = high_bits;
+                    let (full_high_bits, _, _, c) = layout::<FuseAug3FullSigs>(n, retry_prob);
+                    assert!(c <= 1.1126, "n = {n}, retry_prob = {retry_prob}, c = {c}");
+                    assert!(full_high_bits <= high_bits, "n = {n}");
+                }
+                n = n * 17 / 16;
+            }
+        }
+
+        #[test]
+        fn test_num_shards_does_not_oscillate() {
+            // The number of segments is an integer, so the minimum number of
+            // vertices per key has a sawtooth behavior as the number of keys
+            // grows, which must not make the number of shards go back and
+            // forth. Nonetheless, a number of shards can become unsuitable
+            // once: duplicate edges can be too frequent for a segment size
+            // before shards are large enough for the next one.
+            fn test<E: ShardEdge<[u64; 2], 3>>(retry_prob: f64) {
+                let (mut prev, mut last_unsuitable) = (0, 0);
+                let mut n = 5_000_000;
+                while n < 1 << 43 {
+                    let mut se = E::default();
+                    se.set_up_shards(n, 0.001, retry_prob);
+                    let high_bits = se.shard_high_bits();
+                    if high_bits < prev {
+                        assert!(
+                            high_bits == prev - 1 && prev > last_unsuitable,
+                            "n = {n}, retry_prob = {retry_prob}: {prev} -> {high_bits}"
+                        );
+                        last_unsuitable = prev;
+                    }
+                    prev = high_bits;
+                    n += n / 2000;
+                }
+            }
+            for retry_prob in [0.001, 0.01, 0.05, 0.3, 0.5] {
+                test::<Fuse3Shards>(retry_prob);
+                test::<Fuse3FullSigs>(retry_prob);
+            }
         }
 
         #[test]
@@ -2577,7 +2570,7 @@ mod fuse {
             // allow shards needing more than 2³² vertices.
             let n = 1_usize << 45;
             let mut se = FuseAug3FullSigs::default();
-            se.set_up_shards(n, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
+            se.set_up_shards(n, 0.001, DEFAULT_RETRY_PROB);
             let avg_shard = (n >> se.shard_high_bits()) as f64;
             assert!(avg_shard * 1.1 * 1.18 <= (1_u64 << 32) as f64);
         }
@@ -2586,7 +2579,7 @@ mod fuse {
         #[should_panic(expected = "does not support")]
         fn test_too_many_keys_fail_early() {
             let mut se = FuseAug3FullSigs::default();
-            se.set_up_shards(1_usize << 50, 0.001, Fuse3Shards::DUP_EDGE_RETRY_PROB);
+            se.set_up_shards(1_usize << 50, 0.001, DEFAULT_RETRY_PROB);
         }
     }
 }
@@ -2647,7 +2640,7 @@ mod mwhc {
 
         fn set_up_shards(&mut self, _n: usize, _eps: f64, _retry_prob: f64) {}
 
-        fn set_up_graphs(&mut self, n: usize, _max_shard: usize) -> (f64, bool) {
+        fn set_up_graphs(&mut self, n: usize, _max_shard: usize, _retry_prob: f64) -> (f64, bool) {
             // The lower bound guarantees a nonzero number of vertices even for
             // an empty key set, mirroring the fuse implementations: a zero
             // vertex count would make the builder chunk the backing array with
@@ -2671,8 +2664,13 @@ mod mwhc {
             max_shard_edges: usize,
             _clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
-            self.set_up_graphs(mwhc_corr_edges(max_shard_edges, num_failures), 0)
+            self.set_up_graphs(
+                mwhc_corr_edges(max_shard_edges, num_failures),
+                0,
+                retry_prob,
+            )
         }
 
         #[inline(always)]
@@ -2829,7 +2827,7 @@ mod mwhc {
                     .min(LOG2_MAX_SHARDS);
         }
 
-        fn set_up_graphs(&mut self, _n: usize, max_shard: usize) -> (f64, bool) {
+        fn set_up_graphs(&mut self, _n: usize, max_shard: usize, _retry_prob: f64) -> (f64, bool) {
             // See Mwhc3NoShards::set_up_graphs for the lower bound.
             self.seg_size = (((max_shard as f64 * 1.23) / 3.).ceil() as usize).max(2);
             if self.shard_high_bits() != 0 {
@@ -2870,8 +2868,13 @@ mod mwhc {
             max_shard_edges: usize,
             _clump: f64,
             num_failures: usize,
+            retry_prob: f64,
         ) -> (f64, bool) {
-            self.set_up_graphs(0, mwhc_corr_edges(max_shard_edges, num_failures))
+            self.set_up_graphs(
+                0,
+                mwhc_corr_edges(max_shard_edges, num_failures),
+                retry_prob,
+            )
         }
 
         #[inline(always)]
@@ -2933,11 +2936,11 @@ mod mwhc {
             // fuse implementations, empty input now gets a minimum segment
             // (of two vertices, so that distinct keys can have distinct edges).
             let mut shards = Mwhc3Shards::default();
-            shards.set_up_graphs(0, 0);
+            shards.set_up_graphs(0, 0, 1.0);
             assert_eq!(shards.num_vertices(), 6);
 
             let mut no_shards = Mwhc3NoShards { seg_size: 0 };
-            no_shards.set_up_graphs(0, 0);
+            no_shards.set_up_graphs(0, 0, 1.0);
             assert_eq!(no_shards.num_vertices(), 6);
         }
 
@@ -2948,7 +2951,7 @@ mod mwhc {
             // the check is portable (no shift literals) and holds on 32 and 64
             // bits. The old code had no guard here.
             let mut no_shards = Mwhc3NoShards { seg_size: 0 };
-            no_shards.set_up_graphs(usize::MAX, 0);
+            no_shards.set_up_graphs(usize::MAX, 0, 1.0);
         }
 
         #[cfg(target_pointer_width = "64")]
@@ -2958,7 +2961,7 @@ mod mwhc {
             // A shard needing more than Vertex::MAX + 1 (2^32) vertices must be
             // rejected: seg_size = ceil(2^32 * 1.23 / 3) gives seg_size * 3 > 2^32.
             let mut shards = Mwhc3Shards::default();
-            shards.set_up_graphs(0, 1usize << 32);
+            shards.set_up_graphs(0, 1usize << 32, 1.0);
         }
 
         #[cfg(target_pointer_width = "64")]
@@ -2972,7 +2975,7 @@ mod mwhc {
                 seg_size: 0,
                 shard_bits_shift: 23, // shard_high_bits = 63 - 23 = 40
             };
-            shards.set_up_graphs(0, 20_500_000);
+            shards.set_up_graphs(0, 20_500_000, 1.0);
         }
     }
 }

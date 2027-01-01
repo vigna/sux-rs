@@ -19,12 +19,45 @@
   anymore. The feature `aarch64_prefetch` is deprecated, and it has no
   effect.
 
+- `VBuilder::retry_prob` (and the `--retry-prob` CLI option) is now the maximum
+  estimated probability that a construction attempt fails for any reason, rather
+  than just because of duplicate edges, for all shard/edge logics based on fuse
+  graphs. The default is still 0.05, but it is 0.3 when using augmented peeling,
+  as before. The field `BuilderArgs::retry_prob` is an `Option`.
+
+- `ShardEdge::set_up_graphs` and `ShardEdge::set_up_corr_graphs` take an
+  additional `retry_prob` parameter, and the new method
+  `ShardEdge::default_retry_prob` returns the default value for a given number
+  of keys.
+
+- The following items, which described the previous choice of the size of fuse
+  graphs, have been removed: `Fuse3NoShards::c`, `Fuse3NoShards::log2_seg_size`,
+  `Fuse3Shards::A`, `Fuse3Shards::B`, `Fuse3Shards::log2_large_seg_size`,
+  `Fuse3Shards::log2_seg_size`, `Fuse3Shards::dup_edge_retry_prob`, and
+  `Fuse3Shards::DUP_EDGE_RETRY_PROB` (use `DEFAULT_RETRY_PROB`).
+
+### Improved
+
+- The number of shards, the size of the segments, and the number of segments of
+  fuse graphs are chosen using a new estimate of the probability that a graph is
+  not peelable. Previously, at some sizes up to about half of the construction
+  attempts failed. Moreover, without augmented peeling small functions and
+  filters use on average less space (e.g., 2-3% less between 1,000 and 100,000
+  keys), above 2 · 10⁷ keys there are never more than 1.1125 vertices per key,
+  and `Fuse3NoShards` uses smaller segments on large key sets, which makes
+  construction faster. Serialized structures are not affected.
+
 ### Fixed
 
 - With 128-bit signatures, `Fuse3NoShards` sorted keys by a part of the
   signature unrelated to the first vertex of an edge, so sorting did not
   improve the locality of memory accesses. Construction is now faster (about
   30% on a billion keys); queries and serialized structures are not affected.
+
+- The construction of `CompVFunc` no longer discards an attempt because of the
+  natural fluctuation of the number of edges of a shard, which is large when
+  codewords are long. At some sizes this happened very frequently (e.g., in more
+  than 20% of the attempts if 1% of the values are escaped using 128 bits).
 
 ## [0.15.7] - 2026-12-17
 

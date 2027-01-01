@@ -27,7 +27,7 @@ use crate::func::codec::{Codec, Coder, HuffmanCoder, HuffmanConf};
 #[cfg(feature = "rayon")]
 use crate::func::peeling::{DoubleStack, FastStack, XorGraph, remove_edge};
 #[cfg(feature = "rayon")]
-use crate::func::vbuilder::SolveError;
+use crate::func::vbuilder::{SolveError, max_shard_too_big};
 #[cfg(feature = "rayon")]
 use crate::traits::bit_vec_ops::BitVecOpsMut;
 #[cfg(feature = "rayon")]
@@ -592,6 +592,7 @@ where
         // of the squared codeword lengths and the sum of the codeword lengths,
         // which measures how much edges are correlated.
         let mut total_edges: usize = 0;
+        let mut total_squares: u64 = 0;
         let mut max_shard_edges: usize = 0;
         let mut max_shard_keys: usize = 0;
         let mut clump: f64 = 0.0;
@@ -605,6 +606,7 @@ where
                 squares_in_shard += len as u64 * len as u64;
             }
             total_edges += edges_in_shard;
+            total_squares += squares_in_shard;
             max_shard_edges = max_shard_edges.max(edges_in_shard);
             max_shard_keys = max_shard_keys.max(keys_in_shard);
             clump = clump.max(squares_in_shard as f64 / edges_in_shard.max(1) as f64);
@@ -613,12 +615,14 @@ where
         // Correlated-graph setup: the first argument is the total key count
         // (the regime selector, analogous to n in set_up_graphs), followed
         // by the largest per-shard key count and per-shard edge count.
+        let retry_prob = vb.graph_retry_prob::<W>(num_keys, store.shard_sizes());
         let (c, aug) = vb.shard_edge.set_up_corr_graphs(
             num_keys,
             max_shard_keys,
             max_shard_edges,
             clump,
             num_failures,
+            retry_prob,
         );
         // This should never really happen--we have static checks
         assert!(!aug, "CompVFunc does not support augmented peeling");
@@ -633,11 +637,18 @@ where
         // total edge count (the shard_size_hint), so the ε-cost guarantee
         // bounds the max shard's edge count, not its key count, which is what
         // the generic VBuilder check compares and therefore skips for hinted
-        // builds. A pathological (>5ε) deviation of max_shard_edges from the
-        // design average means resharding with a new seed; the bounded retry
-        // cap turns a persistently bad distribution into a clean error rather
-        // than an unbounded loop.
-        if max_shard_edges as f64 > (1.0 + 5.0 * vb.eps) * total_edges as f64 / num_shards as f64 {
+        // builds. The fluctuation of the number of edges of a shard is larger
+        // than that of its number of keys, as all edges of a key are in the
+        // same shard. A pathological deviation means resharding with a new
+        // seed; the bounded retry cap turns a persistently bad distribution
+        // into a clean error rather than an unbounded loop.
+        if max_shard_too_big(
+            max_shard_edges,
+            total_edges,
+            num_shards,
+            total_squares as f64 / total_edges.max(1) as f64,
+            vb.eps,
+        ) {
             return Err(SolveError::MaxShardTooBig.into());
         }
 
@@ -903,7 +914,7 @@ where
     };
     let mut shard_edge = E::default();
     shard_edge.set_up_shards(0, 1.0, 1.0);
-    shard_edge.set_up_graphs(0, 1);
+    shard_edge.set_up_graphs(0, 1, 1.0);
     let shard_size = shard_edge.num_vertices();
     CompVFunc {
         shard_edge,

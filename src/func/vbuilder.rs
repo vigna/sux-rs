@@ -35,7 +35,7 @@ use sync_cell_slice::SyncSlice;
 use thread_priority::ThreadPriority;
 use value_traits::slices::{SliceByValue, SliceByValueMut};
 
-use super::shard_edge::{Fuse3Shards, FuseAug3Shards, LOG2_MAX_SHARDS};
+use super::shard_edge::{FuseAug3Shards, LOG2_MAX_SHARDS};
 
 /// Returns the default maximum number of threads: `min(16, available_parallelism)`.
 fn default_max_num_threads() -> usize {
@@ -43,6 +43,14 @@ fn default_max_num_threads() -> usize {
         .map(|p| p.get().min(16))
         .unwrap_or(1)
 }
+
+/// After this number of keys we check for duplicate local signatures:
+/// in the case of filters we remove them, in the case of functions the
+/// construction attempt fails.
+#[cfg(target_pointer_width = "64")]
+const MAX_NO_LOCAL_SIG_CHECK: usize = 1 << 33;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_NO_LOCAL_SIG_CHECK: usize = usize::MAX;
 
 /// A builder for static functions, static filters, and the structures based
 /// on them.
@@ -61,8 +69,8 @@ fn default_max_num_threads() -> usize {
 ///   core memory; only sequential constructors support this option;
 /// - [`temp_dir`]: the directory of the on-disk buckets of offline mode;
 /// - [`eps`]: the target relative space loss due to ε-cost sharding;
-/// - [`retry_prob`]: the maximum probability of a retry caused by duplicate
-///   edges;
+/// - [`retry_prob`]: the maximum probability that a construction attempt must
+///   be retried;
 /// - [`low_mem`]: forces the low-memory (`true`) or the high-memory (`false`)
 ///   peeler; by default, the builder chooses depending on the number of
 ///   threads and shards;
@@ -242,26 +250,34 @@ pub struct VBuilder<D, S = [u64; 2], E = FuseAug3Shards> {
     #[setters(generate = true, strip_option)]
     pub(crate) eps: f64,
 
-    /// The maximum probability of a construction retry caused by duplicate
-    /// hyperedges.
+    /// The maximum probability that a construction attempt must be retried.
     ///
-    /// Sharding is limited so that the probability that a shard contains two
-    /// identical hyperedges, which forces a new construction attempt with a
-    /// different seed, is at most this value. The bound does not cover
-    /// duplicate local signatures, which can occur only with huge key sets
-    /// and lead to [`BuildError::DuplicateLocalSignatures`] (see
-    /// [`MAX_LOCAL_SIG_FUNC_KEYS`](crate::func::shard_edge::MAX_LOCAL_SIG_FUNC_KEYS));
-    /// however, when building a function the builder logs a warning if their
-    /// probability exceeds this value. The
-    /// value must lie in the half-open interval (0 . . 1];
-    /// constructors return an error otherwise.
+    /// An attempt fails, and must be repeated with a different seed, if two
+    /// keys have the same local signature, or if the graph of some shard is
+    /// not solvable, usually because it contains two identical hyperedges or
+    /// because it is too dense. The number of shards and the size of the
+    /// graphs are chosen so that the estimated probability of a failure is at
+    /// most this value. With a few hundred keys the estimate is less accurate,
+    /// and the actual probability can be higher (e.g., 37% instead of 30%).
     ///
-    /// The default is 0.05. Setting a larger bound will in general provide
-    /// finer shards at the price of a higher probability of retrying the
-    /// construction with a new seed: with values close to one, construction
-    /// might need many attempts, and fail if it exhausts them.
-    #[setters(generate = true)]
-    pub(crate) retry_prob: f64,
+    /// A smaller value makes retries less frequent, but it can increase space
+    /// usage, in particular on small key sets, and on large key sets it can
+    /// reduce the number of shards. If the value cannot be attained, the
+    /// construction proceeds with a larger probability of a retry: this
+    /// happens, in particular, with functions so large that duplicate local
+    /// signatures are likely (see
+    /// [`MAX_LOCAL_SIG_FUNC_KEYS`](crate::func::shard_edge::MAX_LOCAL_SIG_FUNC_KEYS)),
+    /// in which case the builder logs a warning.
+    ///
+    /// The value must lie in the half-open interval (0 . . 1]; constructors
+    /// return an error otherwise. Values larger than 1/2 are treated as 1/2
+    /// when choosing the size of fuse graphs.
+    ///
+    /// The default depends on the shard/edge logic and on the number of keys
+    /// (see [`ShardEdge::default_retry_prob`]): it is 0.05, except for logics
+    /// using augmented peeling, which use 0.3 up to 2 · 10⁷ keys.
+    #[setters(generate = true, strip_option)]
+    pub(crate) retry_prob: Option<f64>,
 
     /// The edge generator.
     pub(crate) shard_edge: E,
@@ -294,7 +310,7 @@ impl<D, S, E: Default> Default for VBuilder<D, S, E> {
             seed: 0,
             log2_buckets: 8,
             eps: 0.001,
-            retry_prob: Fuse3Shards::DUP_EDGE_RETRY_PROB,
+            retry_prob: None,
             shard_edge: E::default(),
             num_keys: 0,
             c: 0.0,
@@ -419,18 +435,31 @@ pub(crate) fn check_num_values(num_keys: usize, num_values: usize) -> anyhow::Re
 }
 
 /// Returns `true` when the largest shard deviates pathologically from the
-/// target ε-cost. Both the sequential and parallel build paths use this
-/// predicate so their acceptance thresholds cannot drift apart.
+/// target ε-cost. All build paths use this predicate so their acceptance
+/// thresholds cannot drift apart.
 ///
-/// The tolerance is the maximum of the ε-cost term `5·eps` times the
-/// average shard size and the statistical term `2.5·√(avg·ln S)`, which
-/// covers the natural fluctuation of the maximum of `S` multinomial
-/// shard sizes (about `√(2·avg·ln S)` above the average).
-fn max_shard_too_big(max_shard: usize, num_keys: usize, num_shards: usize, eps: f64) -> bool {
+/// The size of a shard is its number of edges, that is, its number of keys,
+/// unless keys have several edges. In that case `clump` is the ratio between
+/// the sum of the squares of the number of edges of each key and the overall
+/// number of edges; otherwise, it is one.
+///
+/// The tolerance is the maximum of the ε-cost term `5·eps` times the average
+/// shard size and the statistical term `2.5·√(clump·avg·ln S)`, which covers
+/// the natural fluctuation of the maximum of `S` shard sizes (about
+/// `√(2·clump·avg·ln S)` above the average): all edges of a key are in the
+/// same shard, so the variance of the size of a shard is about `clump·avg`.
+pub(crate) fn max_shard_too_big(
+    max_shard: usize,
+    num_edges: usize,
+    num_shards: usize,
+    clump: f64,
+    eps: f64,
+) -> bool {
     // f64 comparison; the usize->f64 precision loss is irrelevant at
     // these magnitudes and matches the surrounding cost model.
-    let avg = num_keys as f64 / num_shards as f64;
-    let tolerance = (5.0 * eps * avg).max(2.5 * (avg * (num_shards as f64).ln().max(1.0)).sqrt());
+    let avg = num_edges as f64 / num_shards as f64;
+    let tolerance =
+        (5.0 * eps * avg).max(2.5 * (clump * avg * (num_shards as f64).ln().max(1.0)).sqrt());
     max_shard as f64 > avg + tolerance
 }
 
@@ -523,7 +552,10 @@ where
         // time). We only reconfigure graph parameters (c, aug, segment size,
         // vertex count) for the actual key count and shard sizes.
         let max_shard = shard_store.shard_sizes().max().unwrap_or(0);
-        (self.c, self.aug) = self.shard_edge.set_up_graphs(self.num_keys, max_shard);
+        let retry_prob = self.graph_retry_prob::<V>(self.num_keys, shard_store.shard_sizes());
+        (self.c, self.aug) = self
+            .shard_edge
+            .set_up_graphs(self.num_keys, max_shard, retry_prob);
 
         pl.info(format_args!("Max value: {max_value}"));
 
@@ -632,7 +664,11 @@ where
         SigVal<F::LocalSig, W>: BitXor + BitXorAssign,
     {
         let mut shard_edge = F::default();
-        shard_edge.set_up_shards(escaped_counts.iter().sum(), self.eps, self.retry_prob);
+        let num_escaped = escaped_counts.iter().sum();
+        let retry_prob = self
+            .retry_prob
+            .unwrap_or_else(|| F::default_retry_prob(num_escaped));
+        shard_edge.set_up_shards(num_escaped, self.eps, retry_prob);
         let shard_high_bits = shard_edge.shard_high_bits();
 
         // Aggregate the counters to the sharding of the function
@@ -1116,16 +1152,18 @@ impl<
             self.eps
         );
         // A retry probability of one is meaningful (accept any amount of
-        // duplicate-edge risk), but zero would forbid sharding entirely and
-        // the comparisons below would reject NaN silently.
-        anyhow::ensure!(
-            self.retry_prob > 0.0 && self.retry_prob <= 1.0,
-            "retry_prob must be in the half-open interval (0..1], got {}",
-            self.retry_prob
-        );
+        // risk), but zero cannot be attained and the comparisons below would
+        // reject NaN silently.
+        if let Some(retry_prob) = self.retry_prob {
+            anyhow::ensure!(
+                retry_prob > 0.0 && retry_prob <= 1.0,
+                "retry_prob must be in the half-open interval (0..1], got {retry_prob}"
+            );
+        }
         if let Some(expected_num_keys) = self.expected_num_keys {
+            let retry_prob = self.actual_retry_prob(expected_num_keys);
             self.shard_edge
-                .set_up_shards(expected_num_keys, self.eps, self.retry_prob);
+                .set_up_shards(expected_num_keys, self.eps, retry_prob);
             self.log2_buckets = self.shard_edge.shard_high_bits();
         }
         pl.info(format_args!(
@@ -1551,6 +1589,49 @@ impl<
         self.try_build_from_sig_store(seed, sig_store, max_value, start, build_fn, pl, state)
     }
 
+    /// Returns the maximum probability of a retry for a structure with
+    /// `num_keys` keys: it is the value set by the user, if any, or the default
+    /// of the shard/edge logic.
+    fn actual_retry_prob(&self, num_keys: usize) -> f64 {
+        self.retry_prob
+            .unwrap_or_else(|| E::default_retry_prob(num_keys))
+    }
+
+    /// Returns the probability that two keys in the same shard have the same
+    /// local signature.
+    fn dup_local_sig_prob(shard_sizes: impl Iterator<Item = usize>) -> f64 {
+        let local_sig_bits = (size_of::<E::LocalSig>() * 8) as f64;
+        let pairs = shard_sizes
+            .map(|m| m as f64 * (m as f64 - 1.0) / 2.0)
+            .sum::<f64>();
+        -f64::exp_m1(-pairs * (-local_sig_bits).exp2())
+    }
+
+    /// Returns the maximum probability with which the graphs can be
+    /// unsolvable, given the number of keys and the size of the shards.
+    ///
+    /// Duplicate local signatures force a new attempt, too, so the graphs can
+    /// use only the part of the retry probability that they leave. The
+    /// exception are large filters, in which duplicates are removed. If
+    /// duplicate local signatures alone exceed the retry probability, there is
+    /// no way to satisfy it, and we return it unchanged.
+    pub(crate) fn graph_retry_prob<V: 'static>(
+        &self,
+        num_keys: usize,
+        shard_sizes: impl Iterator<Item = usize>,
+    ) -> f64 {
+        let retry_prob = self.actual_retry_prob(num_keys);
+        if TypeId::of::<V>() == TypeId::of::<EmptyVal>() && num_keys > MAX_NO_LOCAL_SIG_CHECK {
+            return retry_prob;
+        }
+        let dup_prob = Self::dup_local_sig_prob(shard_sizes);
+        if dup_prob < retry_prob {
+            (retry_prob - dup_prob) / (1.0 - dup_prob)
+        } else {
+            retry_prob
+        }
+    }
+
     /// Returns the name of the shard/edge logic with full signatures
     /// suggested in messages (see [`ShardEdge::full_sigs_name`]).
     fn full_sigs_name(&self) -> &'static str {
@@ -1640,8 +1721,9 @@ impl<
         // strategy is sized for the hinted workload rather than the raw key
         // count.
         let shard_n = self.shard_size_hint.unwrap_or(num_keys);
+        let retry_prob = self.actual_retry_prob(shard_n);
         let shard_edge = &mut self.shard_edge;
-        shard_edge.set_up_shards(shard_n, self.eps, self.retry_prob);
+        shard_edge.set_up_shards(shard_n, self.eps, retry_prob);
 
         let shard_store = sig_store.into_shard_store(shard_edge.shard_high_bits())?;
         let max_shard = shard_store.shard_sizes().max().unwrap_or(0);
@@ -1660,14 +1742,9 @@ impl<
         if TypeId::of::<E::LocalSig>() != TypeId::of::<S>()
             && TypeId::of::<V>() != TypeId::of::<EmptyVal>()
         {
-            let local_sig_bits = (size_of::<E::LocalSig>() * 8) as f64;
-            let colliding_pairs = shard_store
-                .shard_sizes()
-                .map(|m| m as f64 * (m as f64 - 1.0) / 2.0)
-                .sum::<f64>()
-                * (-local_sig_bits).exp2();
-            let dup_prob = -f64::exp_m1(-colliding_pairs);
-            if dup_prob > self.retry_prob {
+            let local_sig_bits = size_of::<E::LocalSig>() * 8;
+            let dup_prob = Self::dup_local_sig_prob(shard_store.shard_sizes());
+            if dup_prob > retry_prob {
                 pl.warn(format_args!(
                     "With {num_keys} keys and {local_sig_bits}-bit local signatures, a construction attempt fails because of duplicate local signatures with probability {:.1}%: use full signatures (e.g., {})",
                     100.0 * dup_prob,
@@ -1681,12 +1758,15 @@ impl<
         // workload, so the per-key average is meaningless and the check is
         // skipped (CompVFunc performs its own check in edge units).
         if self.shard_size_hint.is_none()
-            && max_shard_too_big(max_shard, num_keys, shard_edge.num_shards(), self.eps)
+            && max_shard_too_big(max_shard, num_keys, shard_edge.num_shards(), 1.0, self.eps)
         {
             return Err(SolveError::MaxShardTooBig.into());
         }
 
-        (self.c, self.aug) = shard_edge.set_up_graphs(num_keys, max_shard);
+        let retry_prob = self.graph_retry_prob::<V>(num_keys, shard_store.shard_sizes());
+        (self.c, self.aug) = self
+            .shard_edge
+            .set_up_graphs(num_keys, max_shard, retry_prob);
         self.num_keys = num_keys;
 
         let store = Box::new(shard_store) as Box<dyn ShardStore<S, V> + Send + Sync>;
@@ -1909,14 +1989,6 @@ impl<
         }
     }
 
-    /// After this number of keys we check for duplicate local signatures:
-    /// in the case of filters we remove them, in the case of functions the
-    /// construction attempt fails.
-    #[cfg(target_pointer_width = "64")]
-    const MAX_NO_LOCAL_SIG_CHECK: usize = 1 << 33;
-    #[cfg(not(target_pointer_width = "64"))]
-    const MAX_NO_LOCAL_SIG_CHECK: usize = usize::MAX;
-
     /// Solves in parallel shards returned by an iterator, storing
     /// the result in `data`.
     ///
@@ -2068,7 +2140,7 @@ impl<
                                     // platforms, disabling the check
                                     #[allow(clippy::absurd_extreme_comparisons)]
                                     if TypeId::of::<E::LocalSig>() != TypeId::of::<S>()
-                                        && self.num_keys > Self::MAX_NO_LOCAL_SIG_CHECK
+                                        && self.num_keys > MAX_NO_LOCAL_SIG_CHECK
                                     {
                                         // Check for duplicate local signatures
 
@@ -3032,14 +3104,39 @@ mod retry_state_tests {
     fn max_shard_too_big_scales_with_eps() {
         // Fuse-like regime: 10⁹ keys in 100 shards, average 10⁷. The
         // ε-cost term dominates: tolerance = 5·0.001·10⁷ = 50000.
-        assert!(!max_shard_too_big(10_050_000, 1_000_000_000, 100, 0.001));
-        assert!(max_shard_too_big(10_060_000, 1_000_000_000, 100, 0.001));
+        assert!(!max_shard_too_big(
+            10_050_000,
+            1_000_000_000,
+            100,
+            1.0,
+            0.001
+        ));
+        assert!(max_shard_too_big(
+            10_060_000,
+            1_000_000_000,
+            100,
+            1.0,
+            0.001
+        ));
         // Small shards: 800000 keys in 16 shards, average 50000. The
         // statistical term dominates: tolerance = 2.5·√(50000·ln 16) ≈
         // 930, so a typical maximum (≈ average + 400) is accepted—the
         // old 0.5% rule rejected it about 60 times per build—while a
         // pathological 4% imbalance is still rejected.
-        assert!(!max_shard_too_big(50_500, 800_000, 16, 0.001));
-        assert!(max_shard_too_big(52_000, 800_000, 16, 0.001));
+        assert!(!max_shard_too_big(50_500, 800_000, 16, 1.0, 0.001));
+        assert!(max_shard_too_big(52_000, 800_000, 16, 1.0, 0.001));
+        // Correlated edges: 369548742 edges in 32 shards, average 11548398,
+        // with keys having 1, 2, 3, or 131 edges in proportions 9:56:34:1. The
+        // standard deviation of a shard size is √50 times larger, and the
+        // largest shard exceeds the average by 0.43% on average, and by more
+        // than 0.5% in 22% of the cases.
+        let too_big = |excess: f64, clump| {
+            let max_shard = (11_548_398.0 * (1.0 + excess)) as usize;
+            max_shard_too_big(max_shard, 369_548_742, 32, clump, 0.001)
+        };
+        assert!(too_big(0.006, 1.0));
+        assert!(!too_big(0.006, 50.0));
+        assert!(!too_big(0.009, 50.0));
+        assert!(too_big(0.012, 50.0));
     }
 }
