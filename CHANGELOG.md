@@ -43,8 +43,8 @@
   not peelable. Previously, at some sizes up to about half of the construction
   attempts failed. Moreover, without augmented peeling small functions and
   filters use on average less space (e.g., 2-3% less between 1,000 and 100,000
-  keys), above 2 · 10⁷ keys there are never more than 1.1125 vertices per key,
-  and `Fuse3NoShards` uses smaller segments on large key sets, which makes
+  keys), above 2 · 10⁷ keys there are never more than 1.12 vertices per key
+  (1.1125 if there are more than 32 shards), and `Fuse3NoShards` uses smaller segments on large key sets, which makes
   construction faster. Serialized structures are not affected.
 
 ### Fixed

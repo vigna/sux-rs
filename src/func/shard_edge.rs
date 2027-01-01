@@ -118,7 +118,7 @@ use rdst::RadixKey;
 use std::fmt::Display;
 
 mod fuse_params;
-use fuse_params::{FuseGraphs, FuseParams};
+use fuse_params::{C3, FuseGraphs, FuseParams, MAX_VERTICES_PER_EDGE_FEW_SHARDS};
 
 /// Shard and edge logic.
 ///
@@ -766,6 +766,13 @@ fn aug_removed_frac(l: u128, log2_seg_size: u32) -> f64 {
 /// fewer than 1.3 million keys, with the default retry probability.
 const AUG_MAX_REMOVED: f64 = 8192.0;
 
+/// The minimum number of edges of the graphs whose density is increased, if
+/// necessary, by [`aug_fuse_params`].
+///
+/// On smaller graphs few edges are removed, and the dense system has a small
+/// impact on the construction time.
+const AUG_MIN_INCREASED_SIZE: usize = 200_000;
+
 /// Returns the log₂ of the segment size and the number 𝓁 of segments in
 /// which the first vertex of an edge can lie that minimize the number of
 /// vertices (𝓁 + 2)*s* of `num_shards` fuse graphs with `num_edges` edges,
@@ -778,6 +785,14 @@ const AUG_MAX_REMOVED: f64 = 8192.0;
 ///
 /// Graphs whose estimated number of removed edges is larger than
 /// [`AUG_MAX_REMOVED`] are discarded, unless no graph satisfies the bound.
+///
+/// Because of the lightly loaded end segments, systems are solvable also when
+/// the density 𝓁*s* / *m* is slightly smaller than the peelability threshold
+/// [`C3`]. In this case, however, peeling keeps getting stuck, and the number
+/// of removed edges increases significantly. Thus, if the graphs have at least
+/// [`AUG_MIN_INCREASED_SIZE`] edges and their density is below the threshold we
+/// add a segment, provided that there are at most
+/// [`MAX_VERTICES_PER_EDGE_FEW_SHARDS`] vertices per edge.
 fn aug_fuse_params(num_edges: usize, num_shards: usize, retry_prob: f64) -> (u32, u128) {
     let m = num_edges.max(1);
     // Smaller segments have too many duplicate edges
@@ -808,7 +823,12 @@ fn aug_fuse_params(num_edges: usize, num_shards: usize, retry_prob: f64) -> (u32
             }
         }
         if let Some((_, log2_seg_size, l)) = best.or(best_any) {
-            return (log2_seg_size, l);
+            let density = (l << log2_seg_size) as f64 / m as f64;
+            let increased_c = ((l + 3) << log2_seg_size) as f64 / m as f64;
+            let increase = m >= AUG_MIN_INCREASED_SIZE
+                && density < C3
+                && increased_c <= MAX_VERTICES_PER_EDGE_FEW_SHARDS;
+            return (log2_seg_size, l + increase as u128);
         }
         ln_success_prob *= 2.0;
     }
@@ -2228,7 +2248,8 @@ mod fuse {
     #[cfg(all(test, target_pointer_width = "64"))]
     mod tests {
         use super::super::{
-            AUG_MAX_REMOVED, DEFAULT_RETRY_PROB, ShardEdge, aug_rank_threshold, aug_removed_frac,
+            AUG_MAX_REMOVED, AUG_MIN_INCREASED_SIZE, C3, DEFAULT_RETRY_PROB,
+            MAX_VERTICES_PER_EDGE_FEW_SHARDS, ShardEdge, aug_rank_threshold, aug_removed_frac,
             aug_success_prob, max_shard_bound, sharding_high_bits,
         };
         use super::{Fuse3FullSigs, Fuse3NoShards, Fuse3Shards, FuseAug3FullSigs, FuseAug3Shards};
@@ -2423,6 +2444,25 @@ mod fuse {
         }
 
         #[test]
+        fn test_aug_density() {
+            // If shards are large enough the density is at least the
+            // peelability threshold, and the space overhead is still small
+            let retry_prob = FuseAug3Shards::DEFAULT_AUG_RETRY_PROB;
+            let mut n = AUG_MIN_INCREASED_SIZE;
+            while n <= FuseAug3Shards::MAX_AUG_SIZE {
+                let mut se = FuseAug3Shards::default();
+                se.set_up_shards(n, 0.001, retry_prob);
+                let max_shard = n.div_ceil(se.num_shards());
+                let (c, aug) = se.set_up_graphs(n, max_shard, retry_prob);
+                assert!(aug, "n = {n}");
+                assert!(c <= MAX_VERTICES_PER_EDGE_FEW_SHARDS, "n = {n}, c = {c}");
+                let density = ((se.l as usize) << se.log2_seg_size) as f64 / max_shard as f64;
+                assert!(density >= C3, "n = {n}, density = {density}");
+                n += n / 1000;
+            }
+        }
+
+        #[test]
         fn test_aug_retry_prob_is_not_attainable() {
             // Values that cannot be attained must not cause an infinite loop
             for n in [0, 1, 2, 3, 10, 100, 1000] {
@@ -2486,7 +2526,7 @@ mod fuse {
         fn test_layouts() {
             // The layouts of the benchmarks of the ε-cost sharding paper
             for (n, expected) in [
-                (1 << 25, (1, 15, 565)),
+                (1 << 25, (2, 15, 283)),
                 (1 << 27, (3, 16, 282)),
                 (1 << 30, (5, 17, 281)),
                 (1 << 33, (7, 18, 281)),
@@ -2515,17 +2555,25 @@ mod fuse {
         #[test]
         fn test_space_of_large_sets() {
             // Above 2 · 10⁷ keys all logics use at most 1.1125 vertices per
-            // key, and a larger retry probability does not reduce sharding
+            // key, or 1.12 if there are at most 32 shards, and a larger retry
+            // probability does not reduce sharding
+            let max_c = |high_bits| if high_bits <= 5 { 1.1201 } else { 1.1126 };
             let mut n = 20_000_001;
             while n < 1 << 43 {
                 let mut prev = 0;
                 for retry_prob in [0.01, 0.05, 0.3] {
                     let (high_bits, _, _, c) = layout::<FuseAug3Shards>(n, retry_prob);
-                    assert!(c <= 1.1126, "n = {n}, retry_prob = {retry_prob}, c = {c}");
+                    assert!(
+                        c <= max_c(high_bits),
+                        "n = {n}, retry_prob = {retry_prob}, c = {c}"
+                    );
                     assert!(high_bits >= prev, "n = {n}, retry_prob = {retry_prob}");
                     prev = high_bits;
                     let (full_high_bits, _, _, c) = layout::<FuseAug3FullSigs>(n, retry_prob);
-                    assert!(c <= 1.1126, "n = {n}, retry_prob = {retry_prob}, c = {c}");
+                    assert!(
+                        c <= max_c(full_high_bits),
+                        "n = {n}, retry_prob = {retry_prob}, c = {c}"
+                    );
                     assert!(full_high_bits <= high_bits, "n = {n}");
                 }
                 n = n * 17 / 16;

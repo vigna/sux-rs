@@ -35,14 +35,17 @@
 //! [`TARGET_VERTICES_PER_EDGE`] vertices per edge; if this is impossible, as it
 //! happens on small graphs, we minimize the number of vertices. When sharding,
 //! we use as many graphs as possible, provided that there are at most
-//! [`MAX_VERTICES_PER_EDGE`] vertices per edge.
+//! [`MAX_VERTICES_PER_EDGE`] vertices per edge, or
+//! [`MAX_VERTICES_PER_EDGE_FEW_SHARDS`] if there are at most [`FEW_SHARDS`]
+//! graphs.
 
 use core::{f64::consts::LN_2, ops::RangeInclusive};
 
 /// The number of vertices per edge we aim at.
 const TARGET_VERTICES_PER_EDGE: f64 = 1.105;
 
-/// The maximum number of vertices per edge when sharding.
+/// The maximum number of vertices per edge when using more than [`FEW_SHARDS`]
+/// shards.
 ///
 /// As segments are large, the number of vertices of a graph increases in large
 /// steps, so with a value too close to [`TARGET_VERTICES_PER_EDGE`] at some
@@ -50,10 +53,21 @@ const TARGET_VERTICES_PER_EDGE: f64 = 1.105;
 /// the number of shards, but also the average space.
 const MAX_VERTICES_PER_EDGE: f64 = 1.1125;
 
+/// The maximum number of vertices per edge when using at most [`FEW_SHARDS`]
+/// shards.
+///
+/// When there are fewer shards than cores, doubling the number of shards almost
+/// halves the construction time, so it is worth some additional space.
+pub(super) const MAX_VERTICES_PER_EDGE_FEW_SHARDS: f64 = 1.12;
+
+/// The maximum number of shards for which we use
+/// [`MAX_VERTICES_PER_EDGE_FEW_SHARDS`].
+const FEW_SHARDS: usize = 32;
+
 /// The peelability threshold of fuse 3-hypergraphs, as a density, when there
 /// are many large segments; it is the inverse of the threshold of random
 /// 3-XORSAT.
-const C3: f64 = 1.0894014266896146;
+pub(super) const C3: f64 = 1.0894014266896146;
 
 /// The minimum number of segments 𝓁 for which we use [`long_threshold`].
 const MIN_LONG_L: u32 = 32;
@@ -341,6 +355,15 @@ impl FuseGraphs {
         (vertices_per_edge * self.total_edges as f64 / self.num_shards as f64) as u128
     }
 
+    /// Returns the maximum number of vertices per edge when sharding.
+    fn max_vertices_per_edge(&self) -> f64 {
+        if self.num_shards <= FEW_SHARDS {
+            MAX_VERTICES_PER_EDGE_FEW_SHARDS
+        } else {
+            MAX_VERTICES_PER_EDGE
+        }
+    }
+
     /// Returns the best parameters among those returned by
     /// [`all_params`](Self::all_params), if any.
     ///
@@ -359,9 +382,9 @@ impl FuseGraphs {
         }
     }
 
-    /// Returns whether the graphs can have at most [`MAX_VERTICES_PER_EDGE`]
-    /// vertices per edge, and be all peelable with probability at least 1 −
-    /// `retry_prob`.
+    /// Returns whether the graphs can have at most
+    /// [`max_vertices_per_edge`](Self::max_vertices_per_edge) vertices per edge,
+    /// and be all peelable with probability at least 1 − `retry_prob`.
     ///
     /// The number of segments is an integer, so the minimum number of vertices
     /// per edge has a sawtooth behavior as the number of edges grows. If we
@@ -373,7 +396,7 @@ impl FuseGraphs {
     pub(super) fn are_feasible(&self, retry_prob: f64) -> bool {
         let risk = self.risk(retry_prob);
         let max_vertices = self
-            .num_vertices(MAX_VERTICES_PER_EDGE)
+            .num_vertices(self.max_vertices_per_edge())
             .min(self.max_vertices) as f64;
         self.all_log2_seg_sizes().any(|log2_seg_size| {
             // One segment for rounding, and the two last segments; if there are
@@ -398,7 +421,7 @@ impl FuseGraphs {
         // however, the bound might be too small.
         if self.num_shards > 1 && self.clump == 1.0 {
             let max_risk = LN_2 / self.num_shards as f64;
-            let bound = self.num_vertices(MAX_VERTICES_PER_EDGE);
+            let bound = self.num_vertices(self.max_vertices_per_edge());
             let mut risk = min_risk;
             loop {
                 let params = self.best_params(risk).filter(|p| p.num_vertices() <= bound);
@@ -612,7 +635,7 @@ mod tests {
                 );
                 let params = graphs.params(retry_prob).unwrap();
                 // ... if it can be satisfied at all
-                let bound = graphs.num_vertices(MAX_VERTICES_PER_EDGE);
+                let bound = graphs.num_vertices(graphs.max_vertices_per_edge());
                 let fits = params.num_vertices() <= bound;
                 assert_eq!(
                     fits,
@@ -640,7 +663,7 @@ mod tests {
         // We tested all cases
         assert_ne!(num_fits, 0);
         assert_ne!(num_relaxed, 0);
-        assert!(!FuseGraphs::new(80_000_000, 16, 5_000_000, None, MAX_VERTICES).are_feasible(0.5));
+        assert!(!FuseGraphs::new(40_000_000, 16, 2_500_000, None, MAX_VERTICES).are_feasible(0.5));
     }
 
     #[test]
